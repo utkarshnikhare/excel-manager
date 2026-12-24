@@ -2,12 +2,15 @@ import React, { useEffect, useMemo, useRef } from 'react';
 import { getOriginalFile, colIndexToExcelLetter } from '../utils/originalFileRegistry';
 import { formatExcelSerialDate } from '../utils/propertyParser';
 import { renderHighlightedText } from '../utils/highlightHelper';
+import { openRawFileAtExactLocation } from '../utils/rawFileNavigator';
 import { useModalFocus } from '../utils/useModalFocus';
 
 const OriginalFileViewerModal = ({ record, dataset = [], highlightTokens = [], onClose }) => {
   const modalRef = useRef(null);
   const closeButtonRef = useRef(null);
   const targetRowRef = useRef(null);
+  const targetCellRef = useRef(null);
+  const targetLineRef = useRef(null);
 
   useModalFocus({
     modalRef,
@@ -102,6 +105,8 @@ const OriginalFileViewerModal = ({ record, dataset = [], highlightTokens = [], o
       header: headers[idx] || `Col ${colIndexToExcelLetter(idx)}`
     }));
 
+    const firstHighlightedColIdx = colCoords.length > 0 ? colCoords[0].index : 0;
+
     return {
       headers,
       rows,
@@ -109,20 +114,62 @@ const OriginalFileViewerModal = ({ record, dataset = [], highlightTokens = [], o
       targetRowArrayIdx,
       exactRowNum,
       highlightedColIndices,
+      firstHighlightedColIdx,
       colCoords
     };
   }, [isPdf, isImage, fileEntry, sourceSheet, record, dataset, sourceFile]);
 
-  // Automatically scroll the viewer directly to the exact target row on mount
+  const effectiveTokens = useMemo(() => {
+    if (Array.isArray(highlightTokens) && highlightTokens.length > 0) return highlightTokens;
+    const auto = [];
+    if (record?.sellerparty) auto.push(record.sellerparty);
+    if (record?.purchaserparty) auto.push(record.purchaserparty);
+    if (record?.docno) auto.push(String(record.docno));
+    return auto;
+  }, [highlightTokens, record]);
+
+  const documentLines = useMemo(() => {
+    if (!isPdf && !isImage) return [];
+    const txt = record?._rawText || record?.pdf_text || record?.propertydescription || record?.extracted_ocr_text || '';
+    if (!txt) return [];
+    const lines = String(txt).split(/\r?\n/);
+    let hitIdx = typeof targetLine === 'number' && targetLine >= 1 ? targetLine - 1 : -1;
+    if (hitIdx < 0 && effectiveTokens.length > 0) {
+      const lowerToks = effectiveTokens.map(t => String(t).toLowerCase()).filter(t => t.length >= 2);
+      hitIdx = lines.findIndex(line => lowerToks.some(tok => line.toLowerCase().includes(tok)));
+    }
+    return lines.map((text, idx) => ({ num: idx + 1, text, isTarget: idx === hitIdx }));
+  }, [isPdf, isImage, record, targetLine, effectiveTokens]);
+
+  // Automatically scroll BOTH vertically (exact row/line) AND horizontally (exact column cell) on mount
   const targetRowIdx = sheetView?.targetRowArrayIdx ?? -1;
   useEffect(() => {
-    if (targetRowRef.current && targetRowIdx >= 0) {
-      const timer = requestAnimationFrame(() => {
-        targetRowRef.current?.scrollIntoView({ behavior: 'auto', block: 'center', inline: 'nearest' });
-      });
-      return () => cancelAnimationFrame(timer);
-    }
-  }, [targetRowIdx]);
+    const timer = requestAnimationFrame(() => {
+      if (targetCellRef.current) {
+        targetCellRef.current.scrollIntoView({ behavior: 'auto', block: 'center', inline: 'center' });
+      } else if (targetRowRef.current) {
+        targetRowRef.current.scrollIntoView({ behavior: 'auto', block: 'center', inline: 'center' });
+      } else if (targetLineRef.current) {
+        targetLineRef.current.scrollIntoView({ behavior: 'auto', block: 'center' });
+      }
+    });
+    return () => cancelAnimationFrame(timer);
+  }, [targetRowIdx, documentLines.length]);
+
+  const handleOpenRawFile = () => {
+    openRawFileAtExactLocation({
+      sourceFile,
+      sourceSheet,
+      isPdf,
+      isImage,
+      fileEntry,
+      sheetView,
+      targetPage,
+      targetLine,
+      rawText: record?._rawText || record?.pdf_text || record?.propertydescription || record?.extracted_ocr_text || '',
+      highlightTokens: effectiveTokens
+    });
+  };
 
   if (!record) return null;
 
@@ -256,17 +303,16 @@ const OriginalFileViewerModal = ({ record, dataset = [], highlightTokens = [], o
           </div>
 
           <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center', flexWrap: 'wrap' }}>
-            {fileEntry?.blobUrl && (
-              <a
-                href={isPdf ? `${fileEntry.blobUrl}#page=${targetPage}` : fileEntry.blobUrl}
-                target={isPdf || isImage ? '_blank' : undefined}
-                download={!isPdf && !isImage ? sourceFile : undefined}
-                rel="noopener noreferrer"
+            {(sheetView || isPdf || isImage) && (
+              <button
+                type="button"
+                onClick={handleOpenRawFile}
                 className="btn btn-primary"
-                style={{ fontSize: '0.8rem', padding: '0.4rem 0.8rem', textDecoration: 'none' }}
+                style={{ fontSize: '0.8rem', padding: '0.4rem 0.85rem' }}
+                title="Open original uploaded file directly at the exact page, column, and row/line"
               >
-                {isPdf ? `↗️ Open PDF at Page ${targetPage}` : isImage ? '↗️ Open Original Image' : '⬇️ Open / Download Raw File'}
-              </a>
+                ↗️ Open Raw File
+              </button>
             )}
             <button
               ref={closeButtonRef}
@@ -311,19 +357,39 @@ const OriginalFileViewerModal = ({ record, dataset = [], highlightTokens = [], o
                 </div>
               )}
 
-              {(record._rawText || record.pdf_text || record.propertydescription) && (
+              {documentLines.length > 0 && (
                 <div style={{
                   background: 'rgba(250, 204, 21, 0.14)',
                   border: '1px solid #eab308',
                   borderRadius: '8px',
                   padding: '0.85rem'
                 }}>
-                  <div style={{ fontSize: '0.75rem', fontWeight: 700, marginBottom: '0.35rem', color: '#854d0e' }}>
+                  <div style={{ fontSize: '0.75rem', fontWeight: 700, marginBottom: '0.45rem', color: '#854d0e' }}>
                     📍 Highlighted Extract — Page {targetPage}{targetLine ? `, Line ${targetLine}` : ''}:
                   </div>
-                  <pre style={{ margin: 0, whiteSpace: 'pre-wrap', fontSize: '0.82rem', fontFamily: 'monospace', lineHeight: 1.5 }}>
-                    {renderHighlightedText(record._rawText || record.pdf_text || record.propertydescription, highlightTokens)}
-                  </pre>
+                  <div style={{ fontFamily: 'monospace', fontSize: '0.82rem', lineHeight: 1.5, maxHeight: '260px', overflow: 'auto', background: 'var(--bg-card)', borderRadius: '6px', padding: '0.35rem' }}>
+                    {documentLines.map((ln) => (
+                      <div
+                        key={ln.num}
+                        ref={ln.isTarget ? targetLineRef : undefined}
+                        style={{
+                          display: 'flex',
+                          gap: '0.6rem',
+                          padding: '0.15rem 0.4rem',
+                          borderRadius: '4px',
+                          background: ln.isTarget ? 'rgba(250, 204, 21, 0.35)' : undefined,
+                          fontWeight: ln.isTarget ? 700 : 400
+                        }}
+                      >
+                        <span style={{ minWidth: '34px', color: 'var(--text-muted)', textAlign: 'right', userSelect: 'none' }}>
+                          {ln.isTarget ? `▶ ${ln.num}` : ln.num}
+                        </span>
+                        <span style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
+                          {renderHighlightedText(ln.text, effectiveTokens)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
                 </div>
               )}
             </div>
@@ -338,7 +404,7 @@ const OriginalFileViewerModal = ({ record, dataset = [], highlightTokens = [], o
               ) : null}
               {record._rawText && (
                 <pre style={{ width: '100%', margin: 0, padding: '0.85rem', background: 'var(--bg-main)', borderRadius: '8px', border: '1px solid var(--border-color)', whiteSpace: 'pre-wrap', fontSize: '0.82rem' }}>
-                  {renderHighlightedText(record._rawText, highlightTokens)}
+                  {renderHighlightedText(record._rawText, effectiveTokens)}
                 </pre>
               )}
             </div>
@@ -410,15 +476,18 @@ const OriginalFileViewerModal = ({ record, dataset = [], highlightTokens = [], o
                         {sheetView.headers.map((h, cIdx) => {
                           const rawCell = rArr[cIdx];
                           const isTargetCell = isTargetRow && sheetView.highlightedColIndices.has(cIdx);
+                          const isAnchorCell = isTargetRow && cIdx === sheetView.firstHighlightedColIdx;
                           const displayCell = /date|दिनांक/i.test(String(h)) ? formatExcelSerialDate(rawCell) : rawCell;
                           return (
                             <td
                               key={cIdx}
+                              ref={isAnchorCell ? targetCellRef : undefined}
                               style={{
                                 padding: '0.45rem 0.6rem',
                                 borderBottom: '1px solid var(--border-color)',
                                 borderRight: '1px solid var(--border-color)',
-                                background: isTargetCell ? 'rgba(59, 130, 246, 0.14)' : undefined,
+                                background: isTargetCell ? 'rgba(59, 130, 246, 0.22)' : undefined,
+                                outline: isTargetCell ? '2px solid #2563eb' : undefined,
                                 fontWeight: isTargetCell ? 700 : 400,
                                 color: 'var(--text-main)',
                                 minWidth: '110px',
@@ -428,7 +497,7 @@ const OriginalFileViewerModal = ({ record, dataset = [], highlightTokens = [], o
                               }}
                             >
                               {displayCell !== undefined && displayCell !== null && displayCell !== ''
-                                ? (isTargetCell || isTargetRow ? renderHighlightedText(String(displayCell), highlightTokens) : String(displayCell))
+                                ? (isTargetCell || isTargetRow ? renderHighlightedText(String(displayCell), effectiveTokens) : String(displayCell))
                                 : '—'}
                             </td>
                           );

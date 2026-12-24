@@ -58,6 +58,7 @@ import {
 } from './src/utils/spreadsheetParser.js';
 import { compilePropertyTimeline, getPartyRoleLabels } from './src/utils/propertyTimeline.js';
 import { colIndexToExcelLetter } from './src/utils/originalFileRegistry.js';
+import { buildRawSpreadsheetHtml, buildRawDocumentHtml, escapeHtml } from './src/utils/rawFileNavigator.js';
 
 // Load the exact production sanitizeExportValue implementation from App.jsx without duplicating logic
 const appSrc = fs.readFileSync(new URL('./src/App.jsx', import.meta.url), 'utf8');
@@ -923,6 +924,41 @@ console.log('===================================================================
   const broadTotalMs = Math.round(performance.now() - tBroad);
   check(broadHits.length === 7510 && broadChips.length === 15, 'S8-Scale7510BroadMatchAndChips');
   check(broadTotalMs < 2500, `S8-Scale7510BroadUnder2.5s: took ${broadTotalMs}ms`);
+
+  // 7. Raw File Navigator Exact-Coordinate Deep-Jump HTML & XSS Safety Checks
+  const navSheetHtml = buildRawSpreadsheetHtml({
+    sourceFile: 'SearchResult4.xls',
+    sourceSheet: 'Sheet1',
+    sheetView: {
+      headers: ['srocode', 'docno', 'docname', 'sellerparty'],
+      rows: [
+        ['srocode', 'docno', 'docname', 'sellerparty'],
+        ['5', '1001', 'Sale', 'Other'],
+        ['5', '14051', '<script>alert(1)</script>', 'Swapnil Moze']
+      ],
+      startRow: 199,
+      targetRowArrayIdx: 2,
+      exactRowNum: 201,
+      highlightedColIndices: new Set([3]),
+      colCoords: [{ index: 3, letter: 'D', header: 'sellerparty' }]
+    },
+    highlightTokens: ['Swapnil', 'Moze']
+  });
+  check(navSheetHtml.includes('id="target-cell"') && navSheetHtml.includes('id="target-row"'), 'S8-RawNavTargetAnchors');
+  check(navSheetHtml.includes("scrollIntoView({ behavior: 'auto', block: 'center', inline: 'center' })"), 'S8-RawNavAutoCenterScript');
+  check(navSheetHtml.includes('<mark class="hit-mark">Swapnil</mark>') && !navSheetHtml.includes('<script>alert(1)</script>'), 'S8-RawNavHighlightAndXssEscape');
+
+  const navPdfHtml = buildRawDocumentHtml({
+    sourceFile: 'deeds_2024.pdf',
+    isPdf: true,
+    blobUrl: 'blob:http://localhost/pdf-test',
+    targetPage: 7,
+    targetLine: 3,
+    rawText: 'Line 1 header\nLine 2 unrelated\nLine 3 Swapnil Moze Buyer',
+    highlightTokens: ['Swapnil Moze']
+  });
+  check(navPdfHtml.includes('#page=7&amp;search=Swapnil%20Moze') && navPdfHtml.includes('id="target-line"'), 'S8-RawNavPdfPageAndLine');
+  check(escapeHtml('<img src=x>') === '&lt;img src=x&gt;', 'S8-RawNavEscapeHtml');
 }
 
 console.log('\n========================================================================');

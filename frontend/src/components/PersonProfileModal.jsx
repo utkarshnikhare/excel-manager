@@ -535,7 +535,10 @@ const PersonProfileModal = ({ personName, dataset, onClose, onExportExcel, onExp
                   <button
                     type="button"
                     className="btn btn-outline"
-                    onClick={() => setInspectedOriginalRecord(rec.row)}
+                    onClick={() => setInspectedOriginalRecord({
+                      ...rec.row,
+                      _matchedColumns: rec.matchedColumns || rec.row?._matchedColumns
+                    })}
                     style={{ fontSize: '0.74rem', padding: '0.25rem 0.55rem', borderColor: '#10b981', color: '#059669' }}
                   >
                     📂 Open Original File
@@ -608,6 +611,7 @@ const PersonProfileModal = ({ personName, dataset, onClose, onExportExcel, onExp
         <OriginalFileViewerModal
           record={inspectedOriginalRecord}
           dataset={dataset}
+          highlightTokens={personName ? [personName, ...String(personName).split(/\s+/).filter(Boolean)] : []}
           onClose={() => setInspectedOriginalRecord(null)}
         />
       )}
