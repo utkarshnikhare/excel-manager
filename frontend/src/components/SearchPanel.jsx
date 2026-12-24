@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useMemo, useRef, startTransition } from 'react';
 import { executeSmartSearch } from '../utils/searchLogic';
 import { extractMatchedPeople } from '../utils/personAggregator';
+import { syncDatasetToWorker, searchDatasetInWorker, isWorkerDatasetReady } from '../utils/workerClient';
 import DataTable from './DataTable';
 import PersonProfileModal from './PersonProfileModal';
 
@@ -96,10 +97,18 @@ const SearchPanel = ({ masterData, _stagedData, onProcessResults, onDone, onExpo
   const [matchMode, setMatchMode] = useState('AND');
 
   const [pendingResults, setPendingResults] = useState(null);
+  const [workerMatchedPeople, setWorkerMatchedPeople] = useState(null);
   const [isSearching, setIsSearching] = useState(false);
   const [tierFilter, setTierFilter] = useState('ALL');
   const [liveAnnouncement, setLiveAnnouncement] = useState('');
   const debounceTimerRef = useRef(null);
+
+  // Sync dataset asynchronously to background Web Worker when masterData changes
+  useEffect(() => {
+    if (Array.isArray(masterData) && masterData.length > 0) {
+      syncDatasetToWorker(masterData);
+    }
+  }, [masterData]);
 
   // Compile active conditions based on active mode
   const activeConditions = useMemo(() => {
@@ -215,10 +224,11 @@ const SearchPanel = ({ masterData, _stagedData, onProcessResults, onDone, onExpo
 
   const effectiveExactMatch = searchModeTab === 'person' ? personExactMatch : isExactMatch;
 
-  // Adaptive debounced live search + non-blocking React transition so keystrokes never stutter
+  // Adaptive debounced live search + Web Worker offloading + non-blocking React transition
   useEffect(() => {
     if (activeConditions.length === 0) {
       setPendingResults(null);
+      setWorkerMatchedPeople(null);
       setIsSearching(false);
       return;
     }
@@ -231,15 +241,44 @@ const SearchPanel = ({ masterData, _stagedData, onProcessResults, onDone, onExpo
     const singleShortQuery = activeConditions.length === 1 &&
       activeConditions[0].column === 'ALL' &&
       String(activeConditions[0].query || '').length < 2;
-    const delayMs = (masterData?.length > 2000 && singleShortQuery) ? 260 : 150;
+    const delayMs = (masterData?.length > 2000 && singleShortQuery) ? 240 : 140;
 
     let cancelled = false;
-    debounceTimerRef.current = setTimeout(() => {
+    debounceTimerRef.current = setTimeout(async () => {
       if (cancelled) return;
+
+      // Offload large-dataset search & person extraction to background Web Worker when synced
+      if (Array.isArray(masterData) && masterData.length > 800 && isWorkerDatasetReady(masterData)) {
+        const personQ = searchModeTab === 'general'
+          ? keyword.trim()
+          : searchModeTab === 'person'
+            ? [personFirstName, personMiddleName, personLastName].map(s => s.trim()).filter(Boolean).join(' ')
+            : '';
+        const workerRes = await searchDatasetInWorker(
+          masterData,
+          activeConditions,
+          matchMode,
+          effectiveExactMatch,
+          personQ
+        );
+        if (cancelled) return;
+        if (workerRes.ok) {
+          startTransition(() => {
+            if (!cancelled) {
+              setPendingResults(workerRes.rows);
+              setWorkerMatchedPeople(workerRes.matchedPeople);
+              setIsSearching(false);
+            }
+          });
+          return;
+        }
+      }
+
       const results = executeSmartSearch(masterData, activeConditions, matchMode, effectiveExactMatch);
       startTransition(() => {
         if (!cancelled) {
           setPendingResults(results);
+          setWorkerMatchedPeople(null);
           setIsSearching(false);
         }
       });
@@ -249,7 +288,7 @@ const SearchPanel = ({ masterData, _stagedData, onProcessResults, onDone, onExpo
       cancelled = true;
       if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
     };
-  }, [activeConditions, masterData, matchMode, effectiveExactMatch]);
+  }, [activeConditions, masterData, matchMode, effectiveExactMatch, searchModeTab, keyword, personFirstName, personMiddleName, personLastName]);
 
   const handleReset = () => {
     setKeyword('');
@@ -313,9 +352,11 @@ const SearchPanel = ({ masterData, _stagedData, onProcessResults, onDone, onExpo
 
   const matchedPeople = useMemo(() => {
     if (!displayedResults || displayedResults.length === 0) return [];
-    // Show person profile pills whenever searching or viewing matched people
+    if (tierFilter === 'ALL' && Array.isArray(workerMatchedPeople)) {
+      return workerMatchedPeople;
+    }
     return extractMatchedPeople(displayedResults, activePersonQuery, 15);
-  }, [displayedResults, activePersonQuery]);
+  }, [displayedResults, activePersonQuery, tierFilter, workerMatchedPeople]);
 
   // Accessible search announcement synchronization (avoids excessive announcements while user is actively typing)
   useEffect(() => {

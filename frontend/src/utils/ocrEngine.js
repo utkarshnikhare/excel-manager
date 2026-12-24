@@ -3,6 +3,9 @@ import { createWorker } from 'tesseract.js';
 import { parseIgrIndex2Text } from './pdfParser.js';
 
 let activeWorker = null;
+let activeWorkerLang = null;
+let pendingWorkerPromise = null;
+let currentProgressCallback = null;
 
 // Determine local asset paths dynamically for browser origin & deployment path
 function getLocalAssetPaths() {
@@ -17,43 +20,68 @@ function getLocalAssetPaths() {
   };
 }
 
-// Initialize Tesseract worker with Marathi + English local traineddata
+// Initialize & reuse persistent Tesseract worker with Marathi + English local traineddata
 export async function getOrCreateOcrWorker(languages = 'mar+eng', onProgress = null) {
-  try {
-    const paths = getLocalAssetPaths();
-    const worker = await createWorker(languages, 1, {
-      workerPath: paths.workerPath,
-      corePath: paths.corePath,
-      langPath: paths.langPath,
-      cacheMethod: 'write',
-      logger: (m) => {
-        if (onProgress && typeof onProgress === 'function') {
-          if (m.status === 'recognizing text') {
-            onProgress({
-              status: 'recognizing',
-              progress: Math.round((m.progress || 0) * 100),
-              detail: `Recognizing text (${Math.round((m.progress || 0) * 100)}%)`
-            });
-          } else {
-            onProgress({
-              status: m.status,
-              progress: Math.round((m.progress || 0) * 100),
-              detail: m.status
-            });
+  currentProgressCallback = typeof onProgress === 'function' ? onProgress : null;
+
+  if (activeWorker && activeWorkerLang === languages) {
+    return activeWorker;
+  }
+
+  if (activeWorker && activeWorkerLang !== languages) {
+    await terminateOcrWorker();
+  }
+
+  if (pendingWorkerPromise) {
+    return pendingWorkerPromise;
+  }
+
+  pendingWorkerPromise = (async () => {
+    try {
+      const paths = getLocalAssetPaths();
+      const worker = await createWorker(languages, 1, {
+        workerPath: paths.workerPath,
+        corePath: paths.corePath,
+        langPath: paths.langPath,
+        cacheMethod: 'write',
+        logger: (m) => {
+          const cb = currentProgressCallback;
+          if (cb) {
+            if (m.status === 'recognizing text') {
+              cb({
+                status: 'recognizing',
+                progress: Math.round((m.progress || 0) * 100),
+                detail: `Recognizing text (${Math.round((m.progress || 0) * 100)}%)`
+              });
+            } else {
+              cb({
+                status: m.status,
+                progress: Math.round((m.progress || 0) * 100),
+                detail: m.status
+              });
+            }
           }
         }
-      }
-    });
-    activeWorker = worker;
-    return worker;
-  } catch (err) {
-    console.warn('Failed to initialize local Tesseract OCR worker:', err);
-    throw err;
-  }
+      });
+      activeWorker = worker;
+      activeWorkerLang = languages;
+      return worker;
+    } catch (err) {
+      activeWorker = null;
+      activeWorkerLang = null;
+      console.warn('Failed to initialize local Tesseract OCR worker:', err);
+      throw err;
+    } finally {
+      pendingWorkerPromise = null;
+    }
+  })();
+
+  return pendingWorkerPromise;
 }
 
 // Terminate OCR worker to free browser memory
 export async function terminateOcrWorker() {
+  pendingWorkerPromise = null;
   if (activeWorker) {
     try {
       await activeWorker.terminate();
@@ -61,27 +89,168 @@ export async function terminateOcrWorker() {
       // Ignore termination cleanup errors
     } finally {
       activeWorker = null;
+      activeWorkerLang = null;
     }
   }
 }
 
-// Contrast-stretch & grayscale preprocessing for cleaner Devanagari/English OCR on noisy or faded scans
+/**
+ * Estimates slight page tilt (-5° to +5°) via horizontal projection row-variance
+ * and deskews the canvas in place when clear tilt is detected.
+ */
+export function estimateAndCorrectSkew(canvas) {
+  if (typeof document === 'undefined' || !canvas || typeof canvas.getContext !== 'function' || canvas.width < 120 || canvas.height < 120) {
+    return { deskewed: false, angleDeg: 0 };
+  }
+  const ctx = canvas.getContext('2d', { willReadFrequently: true }) || canvas.getContext('2d');
+  if (!ctx) return { deskewed: false, angleDeg: 0 };
+
+  try {
+    const scale = Math.min(1, 220 / canvas.width);
+    const sw = Math.max(40, Math.round(canvas.width * scale));
+    const sh = Math.max(40, Math.round(canvas.height * scale));
+    const probe = document.createElement('canvas');
+    probe.width = sw;
+    probe.height = sh;
+    const pCtx = probe.getContext('2d', { willReadFrequently: true });
+    if (!pCtx) return { deskewed: false, angleDeg: 0 };
+    pCtx.drawImage(canvas, 0, 0, sw, sh);
+    const src = pCtx.getImageData(0, 0, sw, sh).data;
+
+    // Precompute dark-ink binary mask on tiny probe for ultra-fast angle projection (< 4ms)
+    const ink = new Uint8Array(sw * sh);
+    for (let i = 0, p = 0; i < src.length; i += 4, p++) {
+      const luma = 0.299 * src[i] + 0.587 * src[i + 1] + 0.114 * src[i + 2];
+      ink[p] = luma < 175 ? 1 : 0;
+    }
+
+    const scoreAngle = (deg) => {
+      const rad = (deg * Math.PI) / 180;
+      const sin = Math.sin(rad);
+      const rowSums = new Int32Array(sh);
+      const cx = sw * 0.5;
+      const cy = sh * 0.5;
+      for (let y = 2; y < sh - 2; y++) {
+        for (let x = 2; x < sw - 2; x += 2) {
+          if (ink[y * sw + x]) {
+            const ry = Math.round((y - cy) * Math.cos(rad) - (x - cx) * sin + cy);
+            if (ry >= 0 && ry < sh) rowSums[ry]++;
+          }
+        }
+      }
+      let mean = 0;
+      for (let y = 0; y < sh; y++) mean += rowSums[y];
+      mean /= sh;
+      let variance = 0;
+      for (let y = 0; y < sh; y++) {
+        const d = rowSums[y] - mean;
+        variance += d * d;
+      }
+      return variance / sh;
+    };
+
+    const baseScore = scoreAngle(0);
+    if (baseScore <= 0.1) return { deskewed: false, angleDeg: 0 };
+
+    let bestAngle = 0;
+    let bestScore = baseScore;
+    for (const deg of [-5, -3.75, -2.5, -1.25, 1.25, 2.5, 3.75, 5]) {
+      const s = scoreAngle(deg);
+      if (s > bestScore) {
+        bestScore = s;
+        bestAngle = deg;
+      }
+    }
+
+    if (bestAngle !== 0 && bestScore > baseScore * 1.18) {
+      const copy = document.createElement('canvas');
+      copy.width = canvas.width;
+      copy.height = canvas.height;
+      const cCtx = copy.getContext('2d');
+      cCtx.drawImage(canvas, 0, 0);
+
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.save();
+      ctx.translate(canvas.width / 2, canvas.height / 2);
+      ctx.rotate((-bestAngle * Math.PI) / 180);
+      ctx.drawImage(copy, -canvas.width / 2, -canvas.height / 2);
+      ctx.restore();
+      return { deskewed: true, angleDeg: bestAngle };
+    }
+  } catch {
+    // Non-fatal fallback
+  }
+  return { deskewed: false, angleDeg: 0 };
+}
+
+// Local illumination flattening, contrast stretch & sharpening for Devanagari/English scans
 export function preprocessCanvasForOcr(canvas) {
   if (!canvas || typeof canvas.getContext !== 'function') return canvas;
   const ctx = canvas.getContext('2d', { willReadFrequently: true }) || canvas.getContext('2d');
   if (!ctx || !canvas.width || !canvas.height) return canvas;
 
   try {
-    const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    estimateAndCorrectSkew(canvas);
+
+    const w = canvas.width;
+    const h = canvas.height;
+    const imgData = ctx.getImageData(0, 0, w, h);
     const data = imgData.data;
-    const pixelCount = canvas.width * canvas.height;
-    const hist = new Uint32Array(256);
+    const pixelCount = w * h;
     const gray = new Uint8Array(pixelCount);
 
     for (let i = 0, p = 0; i < data.length; i += 4, p++) {
-      const luma = Math.round(0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]);
-      gray[p] = luma;
-      hist[luma]++;
+      gray[p] = Math.round(0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]);
+    }
+
+    // Fast integral-image illumination flattening (removes uneven mobile shadows & watermark shading cleanly)
+    const integral = new Float64Array((w + 1) * (h + 1));
+    for (let y = 0; y < h; y++) {
+      let rowSum = 0;
+      const rowOffset = y * w;
+      const intRow = (y + 1) * (w + 1);
+      const prevRow = y * (w + 1);
+      for (let x = 0; x < w; x++) {
+        rowSum += gray[rowOffset + x];
+        integral[intRow + x + 1] = integral[prevRow + x + 1] + rowSum;
+      }
+    }
+
+    const flat = new Uint8Array(pixelCount);
+    const hist = new Uint32Array(256);
+
+    if (Math.min(w, h) >= 32) {
+      const halfWin = Math.max(24, Math.min(48, Math.floor(Math.min(w, h) / 6)));
+      for (let y = 0; y < h; y++) {
+        const y0 = Math.max(0, y - halfWin);
+        const y1 = Math.min(h - 1, y + halfWin);
+        for (let x = 0; x < w; x++) {
+          const x0 = Math.max(0, x - halfWin);
+          const x1 = Math.min(w - 1, x + halfWin);
+          const area = (x1 - x0 + 1) * (y1 - y0 + 1);
+          const localSum =
+            integral[(y1 + 1) * (w + 1) + (x1 + 1)] -
+            integral[y0 * (w + 1) + (x1 + 1)] -
+            integral[(y1 + 1) * (w + 1) + x0] +
+            integral[y0 * (w + 1) + x0];
+          const localBg = localSum / area;
+          const p = y * w + x;
+          const raw = gray[p];
+          // Uniform proportional normalization flattens broad shadows monotonically without inverting edges
+          const adjusted = localBg > 30
+            ? Math.max(0, Math.min(255, Math.round((raw / localBg) * 200)))
+            : raw;
+          flat[p] = adjusted;
+          hist[adjusted]++;
+        }
+      }
+    } else {
+      for (let p = 0; p < pixelCount; p++) {
+        const v = gray[p];
+        flat[p] = v;
+        hist[v]++;
+      }
     }
 
     // 2nd to 98th percentile linear contrast stretch
@@ -108,7 +277,7 @@ export function preprocessCanvasForOcr(canvas) {
 
     const range = Math.max(16, maxVal - minVal);
     for (let i = 0, p = 0; i < data.length; i += 4, p++) {
-      const stretched = Math.max(0, Math.min(255, Math.round(((gray[p] - minVal) * 255) / range)));
+      const stretched = Math.max(0, Math.min(255, Math.round(((flat[p] - minVal) * 255) / range)));
       data[i] = stretched;
       data[i + 1] = stretched;
       data[i + 2] = stretched;
@@ -151,7 +320,10 @@ export async function recognizeImage(imageSource, options = {}) {
       words: result.data.words || []
     };
   } catch (err) {
-    if (err?.name === 'AbortError') throw err;
+    if (err?.name === 'AbortError') {
+      await terminateOcrWorker();
+      throw err;
+    }
     console.warn('Image OCR failed:', err);
     return {
       success: false,
@@ -272,7 +444,10 @@ export async function ocrScannedPdf(pdfDoc, fileName, onProgressOrOptions) {
       _pagesScanned: pageOcrResults.length
     }));
   } catch (err) {
-    if (err?.name === 'AbortError') throw err;
+    if (err?.name === 'AbortError') {
+      await terminateOcrWorker();
+      throw err;
+    }
     console.warn('Scanned PDF OCR failed:', err);
     return [{
       docno: '',

@@ -2,6 +2,16 @@
 // 100% Client-Side In-Memory Execution
 
 import { normalizeDevanagariDigits, formatINR } from './propertyParser.js';
+import { transliterate, getSkeleton } from './searchLogic.js';
+
+function normalizeSocietySkeleton(societyName) {
+  if (!societyName) return '';
+  const cleaned = transliterate(String(societyName))
+    .replace(/\b(?:co-?op(?:erative)?|housing|society|chs|ltd|limited|apartment|apartments|residency|project)\b/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return getSkeleton(cleaned);
+}
 
 // Normalize property identifiers for composite identity matching
 export function normalizeUnitId(str) {
@@ -140,19 +150,24 @@ export function findMatchingPropertyRecords(arg1, arg2) {
     const rowWing = extractWingIdentifier(row);
     if (targetWing && rowWing && targetWing !== rowWing) return false;
 
-    // Society matching
+    // Society matching (exact, substring, OR phonetic skeleton match for spelling variants like Ashiyana vs Aashiyana)
     const rowSociety = String(row.society || '').toLowerCase().trim();
     if (targetSociety && rowSociety) {
-      if (rowSociety === targetSociety) {
-        // If societies match, also verify conflicting surveys don't belong to completely different properties
+      const targetSkel = normalizeSocietySkeleton(targetSociety);
+      const rowSkel = normalizeSocietySkeleton(rowSociety);
+      const societiesCompatible =
+        rowSociety === targetSociety ||
+        rowSociety.includes(targetSociety) ||
+        targetSociety.includes(rowSociety) ||
+        (targetSkel.length >= 4 && rowSkel.length >= 4 && (rowSkel === targetSkel || rowSkel.includes(targetSkel) || targetSkel.includes(rowSkel)));
+
+      if (societiesCompatible) {
         const rowSurvey = extractSurveyIdentifier(row);
         if (targetSurvey && rowSurvey && targetSurvey !== rowSurvey) {
-          // If survey numbers are completely different (e.g. 42 vs 99), keep separate
           return false;
         }
         return true;
       }
-      if (rowSociety.includes(targetSociety) || targetSociety.includes(rowSociety)) return true;
     }
 
     return false;

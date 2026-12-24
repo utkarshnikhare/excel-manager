@@ -111,17 +111,33 @@ function App() {
     checkSavedWorkspace();
   }, []);
 
-  // Debounced auto-save to IndexedDB whenever masterData or stagedData updates
+  // Debounced auto-save to IndexedDB whenever masterData or stagedData updates (surfaces quota errors visibly)
   useEffect(() => {
     if (!masterData || masterData.length === 0) return;
-    const timer = setTimeout(() => {
-      saveWorkspace({
-        masterData,
-        fileMeta,
-        stagedData
-      }).catch(err => console.warn('Auto-save error:', err));
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      try {
+        const ok = await saveWorkspace({
+          masterData,
+          fileMeta,
+          stagedData
+        });
+        if (!cancelled && !ok) {
+          setSaveToast('⚠️ Storage restricted / quota full');
+          setTimeout(() => setSaveToast(''), 4000);
+        }
+      } catch (err) {
+        console.warn('Auto-save error:', err);
+        if (!cancelled) {
+          setSaveToast('⚠️ Storage restricted / quota full');
+          setTimeout(() => setSaveToast(''), 4000);
+        }
+      }
     }, 2000);
-    return () => clearTimeout(timer);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
   }, [masterData, fileMeta, stagedData]);
 
   const handleRestoreWorkspace = () => {

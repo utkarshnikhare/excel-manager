@@ -4,6 +4,7 @@ import { parseImageFile } from '../utils/imageParser';
 import { canonicalRecordHash } from '../utils/searchLogic';
 import { registerOriginalFile } from '../utils/originalFileRegistry';
 import { propagateMergedCells, detectHeaderRow, normalizeRowData, extractWorksheetRecords } from '../utils/spreadsheetParser';
+import { parseSpreadsheetOffThread } from '../utils/workerClient';
 import PasswordPromptModal from './PasswordPromptModal';
 
 export { propagateMergedCells, detectHeaderRow, normalizeRowData, extractWorksheetRecords };
@@ -98,7 +99,11 @@ const FileUpload = ({ onDataParsed, isAppendMode = false }) => {
     setProgress({ current: 0, total: files.length, percent: 0, records: 0, currentFileName: '', detail: '' });
 
     try {
-      const XLSX = await import('xlsx');
+      let cachedXlsx = null;
+      const getXlsx = async () => {
+        if (!cachedXlsx) cachedXlsx = await import('xlsx');
+        return cachedXlsx;
+      };
       let combinedData = [];
       const seenRecords = new Set();
       const sheetNames = [];
@@ -219,11 +224,80 @@ const FileUpload = ({ onDataParsed, isAppendMode = false }) => {
         }
 
         // -------------------------------------------------------------
-        // Ingest Excel & Password-Protected Decryption Interceptor
+        // Ingest Excel & Password-Protected Decryption Interceptor (Web Worker First)
         // -------------------------------------------------------------
+        setProgress(prev => ({ ...prev, detail: `Parsing ${file.name} in background thread...` }));
+        let workerRes = await parseSpreadsheetOffThread(buffer, file.name);
+        if (!workerRes.ok && workerRes.isEncrypted) {
+          workerRes = await new Promise((resolve) => {
+            setEncryptedModalState({
+              fileName: file.name,
+              onDecrypt: async (password) => {
+                const retry = await parseSpreadsheetOffThread(buffer, file.name, password);
+                if (retry.ok) {
+                  setEncryptedModalState(null);
+                  resolve(retry);
+                  return true;
+                }
+                if (retry.fallbackRequired) {
+                  try {
+                    const XLSX = await getXlsx();
+                    parseBufferToWorkbook(XLSX, buffer, file.name, password);
+                    setEncryptedModalState(null);
+                    resolve({ fallbackRequired: true, password });
+                    return true;
+                  } catch {
+                    return false;
+                  }
+                }
+                return false;
+              },
+              onSkip: () => {
+                setEncryptedModalState(null);
+                resolve({ cancelled: true });
+              }
+            });
+          });
+        }
+
+        if (workerRes.ok) {
+          let addedCount = 0;
+          for (let r = 0; r < workerRes.rows.length; r++) {
+            const row = workerRes.rows[r];
+            const dedupeKey = `${file.name}_${row.source_sheet || ''}_${canonicalRecordHash(row)}`;
+            if (!seenRecords.has(dedupeKey)) {
+              seenRecords.add(dedupeKey);
+              combinedData.push(row);
+              addedCount++;
+            }
+          }
+          for (const sn of workerRes.sheetNames) {
+            if (!sheetNames.includes(sn)) sheetNames.push(sn);
+          }
+          registerOriginalFile(file.name, { file, kind: 'spreadsheet', sheets: workerRes.originalSheetsData });
+          fileSummary.push({
+            name: file.name,
+            status: addedCount > 0 ? 'SUCCESS' : 'WARNING',
+            count: addedCount,
+            sheets: workerRes.sheetCount,
+            uncertainCount: 0,
+            note: addedCount === 0
+              ? 'Sheet contained 0 data rows'
+              : `${workerRes.sheetCount} sheet(s)${workerRes.headerOffsetNotes?.length ? ` (${workerRes.headerOffsetNotes[0]})` : ''}`
+          });
+          continue;
+        }
+
+        if (workerRes.cancelled || (!workerRes.fallbackRequired && workerRes.error)) {
+          fileSummary.push({ name: file.name, status: 'FAILED', count: 0, uncertainCount: 0, note: workerRes.error || 'Could not decrypt or read workbook' });
+          continue;
+        }
+
+        // Main-thread fallback (when Web Workers are unavailable)
+        const XLSX = await getXlsx();
         let workbook = null;
         try {
-          workbook = parseBufferToWorkbook(XLSX, buffer, file.name);
+          workbook = parseBufferToWorkbook(XLSX, buffer, file.name, workerRes.password || null);
         } catch (readErr) {
           if (isEncryptedError(readErr)) {
             workbook = await new Promise((resolve) => {

@@ -292,12 +292,37 @@ const DataTable = ({ data, allData, onDeleteRow, searchTokens = [], onExportExce
   const activePage = Math.min(currentPage, totalPages);
 
   const paginatedData = useMemo(() => {
-    if (rowsPerPage === 'All') {
-      return sortedData.length > 1500 ? sortedData.slice(0, 1500) : sortedData;
+    const slice = rowsPerPage === 'All'
+      ? (sortedData.length > 1500 ? sortedData.slice(0, 1500) : sortedData)
+      : sortedData.slice((activePage - 1) * rowsPerPage, (activePage - 1) * rowsPerPage + rowsPerPage);
+
+    const result = [...slice];
+    // Lazy snippet resolution for visible page rows beyond rank #100 (immutable copy avoids hook mutation)
+    if (activeHighlightTokens.length > 0 && result.length > 0) {
+      const toks = activeHighlightTokens.map(t => t.toLowerCase());
+      const priCols = ['sellerparty', 'purchaserparty', 'propertydescription', 'docno', 'survey_no', 'flat_no', 'society', 'docname', 'pdf_text', 'extracted_ocr_text'];
+      for (let i = 0; i < result.length; i++) {
+        const row = result[i];
+        if (!row || !row._matchTier || row._matchedSnippet) continue;
+        const keys = [...priCols, ...Object.keys(row).filter(k => !k.startsWith('_') && !priCols.includes(k))];
+        for (let k = 0; k < keys.length; k++) {
+          const colKey = keys[k];
+          const val = row[colKey];
+          if (!val) continue;
+          const strVal = String(val).trim();
+          const low = strVal.toLowerCase();
+          if (toks.some(t => low.includes(t))) {
+            result[i] = {
+              ...row,
+              _matchedSnippet: `${colKey}: ${strVal.slice(0, 95)}${strVal.length > 95 ? '...' : ''}`
+            };
+            break;
+          }
+        }
+      }
     }
-    const startIndex = (activePage - 1) * rowsPerPage;
-    return sortedData.slice(startIndex, startIndex + rowsPerPage);
-  }, [sortedData, activePage, rowsPerPage]);
+    return result;
+  }, [sortedData, activePage, rowsPerPage, activeHighlightTokens]);
 
   const handleSort = (col) => {
     setSortConfig(prev => {

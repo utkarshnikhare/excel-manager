@@ -156,6 +156,24 @@ const PersonProfileModal = ({ personName, dataset, onClose, onExportExcel, onExp
                 ))}
               </div>
             )}
+
+            {profile.hasMiddleNameAmbiguity && (
+              <div
+                data-testid="middle-name-ambiguity-warning"
+                style={{
+                  marginTop: '0.55rem',
+                  padding: '0.45rem 0.7rem',
+                  borderRadius: '6px',
+                  background: 'rgba(245, 158, 11, 0.12)',
+                  border: '1px solid rgba(245, 158, 11, 0.45)',
+                  color: '#92400e',
+                  fontSize: '0.76rem',
+                  fontWeight: 600
+                }}
+              >
+                ⚠️ Possible namesake overlap: Records include distinct middle names ({profile.conflictingMiddleVariants.join(', ')}). Include the middle name to isolate one individual.
+              </div>
+            )}
           </div>
 
           <div style={{ display: 'flex', gap: '0.45rem', alignItems: 'center', flexWrap: 'wrap' }}>

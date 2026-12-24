@@ -56,9 +56,10 @@ import {
   normalizeRowData,
   extractWorksheetRecords
 } from './src/utils/spreadsheetParser.js';
-import { compilePropertyTimeline, getPartyRoleLabels } from './src/utils/propertyTimeline.js';
+import { compilePropertyTimeline, getPartyRoleLabels, findMatchingPropertyRecords } from './src/utils/propertyTimeline.js';
 import { colIndexToExcelLetter } from './src/utils/originalFileRegistry.js';
 import { buildRawSpreadsheetHtml, buildRawDocumentHtml, escapeHtml } from './src/utils/rawFileNavigator.js';
+import { stripTransientCaches, compressWorkspacePayload, decompressWorkspacePayload } from './src/utils/workspaceStorage.js';
 
 // Load the exact production sanitizeExportValue implementation from App.jsx without duplicating logic
 const appSrc = fs.readFileSync(new URL('./src/App.jsx', import.meta.url), 'utf8');
@@ -959,6 +960,58 @@ console.log('===================================================================
   });
   check(navPdfHtml.includes('#page=7&amp;search=Swapnil%20Moze') && navPdfHtml.includes('id="target-line"'), 'S8-RawNavPdfPageAndLine');
   check(escapeHtml('<img src=x>') === '&lt;img src=x&gt;', 'S8-RawNavEscapeHtml');
+
+  // 8. Priority 1-3 & Functional Weaknesses Regression Checks
+  // 8a. Multi-line seller/buyer party capture & rotated/wrapped PDF table reconstruction
+  const multiLineDeed = `दस्तऐवज क्र. : 7102 / २०२४
+नोंदणी दिनांक : 11/06/2024
+दस्तऐवजाचा प्रकार : खरेदीखत
+मोबदला : ₹ 62,00,000
+दस्तऐवज करून देणारा : 1) श्री. सुरेश पाटील
+2) श्रीमती आशा पाटील
+दस्तऐवज करून घेणारा : 1) दीपक बन्सल
+2) प्रिया बन्सल
+मिळकतीचे वर्णन : फ्लॅट क्र. 304, प्राईड आशियाना, पुणे`;
+  const [multiPartyParsed] = parseIgrIndex2Text(multiLineDeed, 'multiline_parties.pdf');
+  check(multiPartyParsed.sellerparty.includes('सुरेश') && multiPartyParsed.sellerparty.includes('आशा'), 'S8-MultiLineSellerCaptured');
+  check(multiPartyParsed.purchaserparty.includes('दीपक') && multiPartyParsed.purchaserparty.includes('प्रिया'), 'S8-MultiLineBuyerCaptured');
+
+  const wrappedTablePage = reconstructPdfPageLayout([
+    { str: 'ID', transform: [1, 0, 0, 1, 40, 720], width: 15 },
+    { str: 'Party', transform: [1, 0, 0, 1, 100, 720], width: 35 },
+    { str: 'Amount', transform: [1, 0, 0, 1, 260, 720], width: 40 },
+    { str: '1', transform: [1, 0, 0, 1, 40, 700], width: 10 },
+    { str: 'Swapnil Dattatray', transform: [1, 0, 0, 1, 100, 700], width: 80 },
+    { str: '50,00,000', transform: [1, 0, 0, 1, 260, 700], width: 50 },
+    { str: 'Moze Co-owner', transform: [1, 0, 0, 1, 102, 686], width: 65 },
+    { str: '2', transform: [1, 0, 0, 1, 40, 666], width: 10 },
+    { str: 'Ramesh Kulkarni', transform: [1, 0, 0, 1, 100, 666], width: 75 },
+    { str: '60,00,000', transform: [1, 0, 0, 1, 260, 666], width: 50 }
+  ]);
+  const wrappedTableRows = parseTabularPdfPages([wrappedTablePage], 'wrapped.pdf', 1);
+  check(Array.isArray(wrappedTableRows) && wrappedTableRows.length === 2 && wrappedTableRows[0].Party.includes('Moze Co-owner'), 'S8-WrappedTableCellMerged');
+
+  // 8b. Workspace storage transient-cache stripping + gzip roundtrip
+  const sampleWorkspaceRow = { docno: '101', buyer: 'Test', _sourceRowNumber: 2, _searchBlob: { rawBlob: 'heavy' }, _personEntriesCache: ['x'] };
+  const stripped = stripTransientCaches([sampleWorkspaceRow]);
+  check(stripped[0]._sourceRowNumber === 2 && stripped[0]._searchBlob === undefined && stripped[0]._personEntriesCache === undefined, 'S8-StripTransientKeepsProvenance');
+  const comp = await compressWorkspacePayload({ masterData: stripped, stagedData: [] });
+  const decomp = await decompressWorkspacePayload(comp.format, comp.buffer);
+  check(decomp.masterData[0].docno === '101' && decomp.masterData[0]._sourceRowNumber === 2, 'S8-WorkspaceCompressionRoundtrip');
+
+  // 8c. Middle-name ambiguity warning inside 2-token Person Profile
+  const ambigRows = [
+    enrichRow({ docno: '1', sellerparty: 'Builder', purchaserparty: 'Swapnil Dattatray Moze', source_file: 'f1.xlsx' }),
+    enrichRow({ docno: '2', sellerparty: 'Builder', purchaserparty: 'Swapnil Ramesh Moze', source_file: 'f2.xlsx' })
+  ];
+  const ambigProfile = buildPersonProfile(ambigRows, 'Swapnil Moze');
+  check(ambigProfile.hasMiddleNameAmbiguity === true && ambigProfile.conflictingMiddleVariants.length === 2, 'S8-MiddleNameAmbiguityDetected');
+
+  // 8d. Society phonetic skeleton matching in propertyTimeline
+  const propA = enrichRow({ docno: '1', propertydescription: 'Flat 503, Wing A, Pride Ashiyana CHS', flat_no: '503', wing: 'A', society: 'Pride Ashiyana CHS' });
+  const propB = enrichRow({ docno: '2', propertydescription: 'Flat 503, Wing A, Pride Aashiyana', flat_no: '503', wing: 'A', society: 'Pride Aashiyana' });
+  const matchedChain = findMatchingPropertyRecords([propA, propB], propA);
+  check(matchedChain.length === 2, `S8-TimelineSocietySkeletonLinks2: got ${matchedChain.length}`);
 }
 
 console.log('\n========================================================================');

@@ -659,10 +659,28 @@ export function buildPersonProfile(dataset, selectedName) {
   // Sort chronological records (newest first when dated, preserving order otherwise)
   records.sort((a, b) => b.sortTimestamp - a.sortTimestamp);
 
+  // Detect whether 2-token query merged records containing distinct middle-name variants (e.g., "Swapnil Dattatray Moze" vs "Swapnil Ramesh Moze")
+  const middleVariantsBySkel = new Map();
+  for (const v of nameVariants) {
+    const toks = getNameTokens(v);
+    if (toks.length >= 3) {
+      const midTok = toks[1];
+      const midKey = midTok.skel || midTok.word;
+      if (midTok.word.length > 1 && midKey && !middleVariantsBySkel.has(midKey)) {
+        middleVariantsBySkel.set(midKey, v);
+      }
+    }
+  }
+  const conflictingMiddleVariants = middleVariantsBySkel.size >= 2
+    ? Array.from(middleVariantsBySkel.values())
+    : [];
+
   return {
     displayName: selectedName,
     totalRecords: records.length,
     totalFiles: fileCounts.size,
+    hasMiddleNameAmbiguity: conflictingMiddleVariants.length >= 2,
+    conflictingMiddleVariants,
     files: Array.from(fileCounts.values()).map(f => ({
       fileName: f.fileName,
       count: f.count,

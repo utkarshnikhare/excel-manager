@@ -51,12 +51,13 @@ export function parseIgrIndex2Text(fullText, fileName, pageTexts = null) {
     const regFeeMatch = block.match(/(?:[०-९\d]+\.\s*)?(?:नोंदणी\s*फी|Registration\s*Fee)\s*[:\-]?\s*(?:₹|Rs\.?)?\s*([०-९\d,]+)/i);
     const regFee = regFeeMatch ? parseFloat(normalizeDevanagariDigits(regFeeMatch[1]).replace(/,/g, '')) : 0;
 
-    // Parties: Seller / Denara & Buyer / Ghenara
-    const sellerMatch = block.match(/(?:[०-९\d]+\.\s*)?(?:दस्तऐवज\s*करून\s*देणारा|Seller|Licensor|देणारा)\s*[:\-]?\s*([^\n\r]+)/i);
-    const sellerParty = sellerMatch ? sellerMatch[1].trim() : '';
+    // Parties: Multi-line capture supporting multiple co-sellers / co-buyers until next Index-II field label
+    const nextFieldLookahead = '(?=\\n\\s*(?:[०-९\\d]+\\.\\s*)?(?:दस्तऐवज|नोंदणी|दुय्यम|बाजारभाव|मुद्रांक|मोबदला|मिळकतीचे|इतर|Seller|Purchaser|Buyer|Property|Consideration|Market|Stamp|Registration|Deed|SRO)|$)';
+    const sellerMatch = block.match(new RegExp(`(?:[०-९\\d]+\\.\\s*)?(?:दस्तऐवज\\s*करून\\s*देणारा|Seller|Licensor|देणारा)\\s*[:\\-]?\\s*([\\s\\S]+?)${nextFieldLookahead}`, 'i'));
+    const sellerParty = sellerMatch ? sellerMatch[1].split(/\r?\n/).map(s => s.trim()).filter(Boolean).join('; ') : '';
 
-    const buyerMatch = block.match(/(?:[०-९\d]+\.\s*)?(?:दस्तऐवज\s*करून\s*घेणारा|Purchaser|Buyer|Licensee|घेणारा)\s*[:\-]?\s*([^\n\r]+)/i);
-    const buyerParty = buyerMatch ? buyerMatch[1].trim() : '';
+    const buyerMatch = block.match(new RegExp(`(?:[०-९\\d]+\\.\\s*)?(?:दस्तऐवज\\s*करून\\s*घेणारा|Purchaser|Buyer|Licensee|घेणारा)\\s*[:\\-]?\\s*([\\s\\S]+?)${nextFieldLookahead}`, 'i'));
+    const buyerParty = buyerMatch ? buyerMatch[1].split(/\r?\n/).map(s => s.trim()).filter(Boolean).join('; ') : '';
 
     // Property Description: Flat no, Survey No, Society
     const descMatch = block.match(/(?:[०-९\d]+\.\s*)?(?:मिळकतीचे\s*वर्णन|Property\s*Description|वर्णन)\s*[:\-]?\s*([\s\S]+?)(?=(?:इतर\s*माहिती|नोंदणी\s*दिनांक|$))/i);
@@ -149,10 +150,12 @@ export function reconstructPdfPageLayout(items = []) {
     const str = typeof item?.str === 'string' ? item.str : '';
     if (!str && !item?.hasEOL) continue;
     const t = Array.isArray(item?.transform) ? item.transform : null;
-    const x = t && Number.isFinite(t[4]) ? t[4] : 0;
-    const y = t && Number.isFinite(t[5]) ? t[5] : 0;
+    // Handle both portrait and 90°/270° rotated PDF coordinate matrices
+    const isRotated90 = t && Math.abs(t[1]) > Math.abs(t[0]) * 1.5;
+    const rawX = t && Number.isFinite(t[4]) ? (isRotated90 ? -t[5] : t[4]) : 0;
+    const rawY = t && Number.isFinite(t[5]) ? (isRotated90 ? t[4] : t[5]) : 0;
     const width = Number.isFinite(item?.width) && item.width > 0 ? item.width : (str.length * 4.5);
-    normalized.push({ str, x, y, width, hasTransform: Boolean(t) });
+    normalized.push({ str, x: rawX, y: rawY, width, hasTransform: Boolean(t) });
   }
 
   if (normalized.length === 0) return { lines: [], text: '' };
@@ -180,6 +183,13 @@ export function reconstructPdfPageLayout(items = []) {
 
   const lines = rowClusters.map(cluster => {
     cluster.items.sort((a, b) => a.x - b.x);
+    const charWidths = cluster.items
+      .filter(it => it.str.trim().length > 0 && it.width > 0)
+      .map(it => it.width / it.str.length)
+      .sort((a, b) => a - b);
+    const medianCharW = charWidths.length > 0 ? charWidths[Math.floor(charWidths.length / 2)] : 4.5;
+    const colGapThreshold = Math.max(9, Math.min(18, medianCharW * 2.1));
+
     const spans = [];
     let currentSpan = null;
 
@@ -190,8 +200,7 @@ export function reconstructPdfPageLayout(items = []) {
         continue;
       }
       const gap = it.x - currentSpan.endX;
-      // Large horizontal gap denotes a separate table column
-      if (gap > 14) {
+      if (gap > colGapThreshold) {
         if (currentSpan.text.trim()) {
           spans.push({ x: currentSpan.x, endX: currentSpan.endX, text: currentSpan.text.trim() });
         }
@@ -264,6 +273,27 @@ export function parseTabularPdfPages(pageLayouts, fileName, numPages) {
       for (let lIdx = startLine; lIdx < lines.length && structuredRows.length < MAX_GENERIC_PDF_ROWS; lIdx++) {
         const line = lines[lIdx];
         const spans = line.spans || [];
+        if (spans.length === 0) continue;
+
+        // Append single-span wrapped continuation line to the matching column of the previous row
+        if (spans.length === 1 && structuredRows.length > 0 && p === candidateHeaderPage) {
+          const sp = spans[0];
+          const spMid = (sp.x + sp.endX) / 2;
+          let bestCol = colAnchors[0];
+          let bestDist = Infinity;
+          for (const col of colAnchors) {
+            const dist = Math.min(Math.abs(spMid - col.midX), Math.abs(sp.x - col.x));
+            if (dist < bestDist) {
+              bestDist = dist;
+              bestCol = col;
+            }
+          }
+          if (bestDist < 90) {
+            const prevRow = structuredRows[structuredRows.length - 1];
+            prevRow[bestCol.name] = prevRow[bestCol.name] ? `${prevRow[bestCol.name]} ${sp.text}` : sp.text;
+            continue;
+          }
+        }
         if (spans.length < 2) continue;
 
         const rowSig = spans.map(s => s.text.toLowerCase()).join('|');
