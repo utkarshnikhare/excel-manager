@@ -274,6 +274,15 @@ const FileUpload = ({ onDataParsed, isAppendMode = false }) => {
           }
 
           for (let r = 0; r < sheetRows.length; r++) {
+            if (r > 0 && r % 2000 === 0) {
+              if (controller.signal.aborted) break;
+              setProgress(prev => ({
+                ...prev,
+                records: combinedData.length,
+                detail: `Indexing ${file.name} (${r.toLocaleString()} / ${sheetRows.length.toLocaleString()} rows)...`
+              }));
+              await new Promise(resolve => setTimeout(resolve, 0));
+            }
             const enriched = sheetRows[r];
             // Include full canonical row hash so distinct flats/units sharing a docno are never silently dropped
             const dedupeKey = `${file.name}_s${s}_${canonicalRecordHash(enriched)}`;

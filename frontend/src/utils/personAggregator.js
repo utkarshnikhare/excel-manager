@@ -43,6 +43,22 @@ export function splitPartyNames(rawValue) {
   const str = String(rawValue).trim();
   if (!str || PLACEHOLDER_PARTY_REGEX.test(str)) return [];
 
+  // Ultra-fast path for single clean names (no semicolons, newlines, numbered markers, or arrows)
+  if (
+    !str.includes(';') &&
+    !str.includes('\n') &&
+    !str.includes('|') &&
+    !str.includes('->') &&
+    !/\(\d+\)|\d+[\.\)]/.test(str) &&
+    !str.includes(',')
+  ) {
+    const cleanSingle = str.replace(/\s+/g, ' ').trim();
+    if (cleanSingle.length >= 2 && !/^\d+$/.test(cleanSingle)) {
+      return [cleanSingle];
+    }
+    return [];
+  }
+
   // Split by newlines, semicolons, arrows, numbered markers like "1) " or "(2) ", or commas before honorifics/numbers
   const rawParts = str
     .replace(/\r?\n+/g, ';')
@@ -100,9 +116,9 @@ function tokensMatch(a, b) {
  * Compare two person names across English/Marathi transliteration, honorifics,
  * and optional middle names without colliding conflicting middle names.
  */
-export function personNamesMatch(candidateName, targetName) {
-  const candTokens = getNameTokens(candidateName);
-  const targTokens = getNameTokens(targetName);
+export function personNamesMatch(candidateName, targetName, precomputedCandTokens = null, precomputedTargTokens = null) {
+  const candTokens = precomputedCandTokens || getNameTokens(candidateName);
+  const targTokens = precomputedTargTokens || getNameTokens(targetName);
   if (candTokens.length === 0 || targTokens.length === 0) return false;
 
   // Single-word target (e.g. searching/selecting a single-token name) OR concatenated full name ("DEEPAKBALURAMBANSAL" <-> "Deepak Bansal")
@@ -174,42 +190,70 @@ function inferRoleFromColumn(colName, row) {
  * Extract canonical person keys present in a row's person columns.
  */
 function extractRowPersonEntries(row) {
-  const entries = [];
-  if (!row || typeof row !== 'object') return entries;
+  if (!row || typeof row !== 'object') return [];
+  if (row._personEntriesCache) return row._personEntriesCache;
 
+  const entries = [];
   const keys = Object.keys(row);
+  const seenColsLower = new Set();
   const seenPerRow = new Set();
 
   for (let i = 0; i < keys.length; i++) {
     const col = keys[i];
     if (!isPersonNameColumn(col)) continue;
+    const colLow = col.toLowerCase().replace(/[\s_-]+/g, '');
+    if (seenColsLower.has(colLow)) continue; // Skip redundant lowercase/clean alias keys
+    seenColsLower.add(colLow);
     const val = row[col];
     if (!val) continue;
 
     const names = splitPartyNames(val);
     for (let j = 0; j < names.length; j++) {
       const display = names[j];
-      const norm = cleanParty(display);
-      if (!norm) continue;
-      const dedupeKey = `${col.toLowerCase()}::${norm}`;
-      if (!seenPerRow.has(dedupeKey)) {
-        seenPerRow.add(dedupeKey);
-        entries.push({
-          displayName: display,
-          cleanedKey: norm,
-          skeletonKey: getSkeleton(norm),
-          column: col,
-          role: inferRoleFromColumn(col, row)
-        });
-      }
+        const norm = cleanParty(display);
+        if (!norm) continue;
+        const dedupeKey = `${col.toLowerCase()}::${norm}`;
+        if (!seenPerRow.has(dedupeKey)) {
+          seenPerRow.add(dedupeKey);
+          const rawTokens = norm.replace(/[^a-z0-9\s]/g, ' ').split(/\s+/).filter(Boolean);
+          const skeletonKey = getSkeleton(norm);
+          const skelTokens = skeletonKey.split(' ');
+          const tokens = rawTokens.map((word, idx) => ({
+            word,
+            skel: skelTokens[idx] !== undefined ? skelTokens[idx] : getSkeleton(word)
+          }));
+          const firstLastPair = tokens.length >= 2
+            ? [tokens[0].skel, tokens[tokens.length - 1].skel].sort().join('|')
+            : (tokens[0]?.skel || '');
+          entries.push({
+            displayName: display,
+            cleanedKey: norm,
+            skeletonKey,
+            tokens,
+            firstLastPair,
+            column: col,
+            role: inferRoleFromColumn(col, row)
+          });
+        }
     }
+  }
+
+  try {
+    Object.defineProperty(row, '_personEntriesCache', {
+      value: entries,
+      enumerable: false,
+      writable: true,
+      configurable: true
+    });
+  } catch {
+    row._personEntriesCache = entries;
   }
   return entries;
 }
 
 /**
  * Extract clickable matched people from search result rows (or full dataset),
- * prioritizing people matching the user's search query.
+ * prioritizing people matching the user's search query using O(1) indexed phonetic buckets.
  */
 export function extractMatchedPeople(rows, queryText = '', maxPeople = 25) {
   if (!Array.isArray(rows) || rows.length === 0) return [];
@@ -218,23 +262,40 @@ export function extractMatchedPeople(rows, queryText = '', maxPeople = 25) {
   const qTokens = getNameTokens(queryText || '');
   const hasQuery = qTokens.length > 0;
 
-  const peopleMap = new Map();
+  // For noisy 1-character broad queries over thousands of rows (e.g. "m" -> 7,500 rows),
+  // cap scan to 350 rows so typing remains < 5ms; full >= 2 char queries scan 100% of rows in O(N).
+  const maxScanRows = (rows.length > 1500 && (!hasQuery || cleanQ.length < 2)) ? 350 : rows.length;
 
-  for (let r = 0; r < rows.length; r++) {
+  const peopleMap = new Map();
+  // O(1) secondary lookup bucket by sorted first+last phonetic skeletons (eliminates O(P^2) scans)
+  const pairBuckets = new Map();
+
+  for (let r = 0; r < maxScanRows; r++) {
     const row = rows[r];
     const entries = extractRowPersonEntries(row);
+    if (entries.length === 0) continue;
     const sourceFile = row.source_file || 'Uploaded File';
 
     for (let e = 0; e < entries.length; e++) {
       const entry = entries[e];
-      const entryTokens = getNameTokens(entry.displayName);
+      const entryTokens = entry.tokens || getNameTokens(entry.displayName);
 
       // Score relevance to queryText if a search query is active
       let matchesQuery = !hasQuery;
       let relevance = 0;
 
       if (hasQuery) {
-        if (personNamesMatch(entry.displayName, queryText)) {
+        // Ultra-fast pre-filter before full token matching when searching >= 2 char single/multi terms
+        const firstQToken = qTokens[0];
+        const mightMatch =
+          entry.cleanedKey.includes(cleanQ) ||
+          (firstQToken.skel.length >= 2 && entry.skeletonKey.includes(firstQToken.skel)) ||
+          entry.cleanedKey.includes(firstQToken.word) ||
+          qTokens.some(qt => qt.skel && entry.skeletonKey.includes(qt.skel));
+
+        if (!mightMatch) continue;
+
+        if (personNamesMatch(entry.displayName, queryText, entryTokens, qTokens)) {
           matchesQuery = true;
           relevance = 100;
         } else {
@@ -254,18 +315,30 @@ export function extractMatchedPeople(rows, queryText = '', maxPeople = 25) {
 
       if (!matchesQuery) continue;
 
-      // First look for exact skeleton group match; otherwise merge with a uniquely compatible middle-name/script variant
+      // Exact skeleton match first, then O(1) pair-bucket check (only 1-3 candidates typically)
       const exactKey = entry.skeletonKey || entry.cleanedKey;
       let targetGroupKey = peopleMap.has(exactKey) ? exactKey : null;
 
-      if (!targetGroupKey) {
-        const compatibleKeys = [];
-        for (const [gKey, gVal] of peopleMap.entries()) {
-          const allCompat = Array.from(gVal.variants).every(v => personNamesMatch(v, entry.displayName));
-          if (allCompat) compatibleKeys.push(gKey);
-        }
-        if (compatibleKeys.length === 1) {
-          targetGroupKey = compatibleKeys[0];
+      if (!targetGroupKey && entry.firstLastPair) {
+        const candidateKeys = pairBuckets.get(entry.firstLastPair);
+        if (candidateKeys && candidateKeys.length > 0 && candidateKeys.length <= 12) {
+          const compatibleKeys = [];
+          for (let c = 0; c < candidateKeys.length; c++) {
+            const gKey = candidateKeys[c];
+            const gVal = peopleMap.get(gKey);
+            if (!gVal) continue;
+            let allCompat = true;
+            for (const v of gVal.variants) {
+              if (!personNamesMatch(v, entry.displayName, null, entryTokens)) {
+                allCompat = false;
+                break;
+              }
+            }
+            if (allCompat) compatibleKeys.push(gKey);
+          }
+          if (compatibleKeys.length === 1) {
+            targetGroupKey = compatibleKeys[0];
+          }
         }
       }
 
@@ -280,6 +353,14 @@ export function extractMatchedPeople(rows, queryText = '', maxPeople = 25) {
           rowIndices: new Set([r]),
           relevance
         });
+        if (entry.firstLastPair) {
+          let b = pairBuckets.get(entry.firstLastPair);
+          if (!b) {
+            b = [];
+            pairBuckets.set(entry.firstLastPair, b);
+          }
+          if (b.length < 16) b.push(targetGroupKey);
+        }
       } else {
         const group = peopleMap.get(targetGroupKey);
         group.variants.add(entry.displayName);

@@ -906,6 +906,23 @@ console.log('===================================================================
     const normalized = normalizeRowData({ Name: xssPayloads[i] }, 'xss.csv', 'S1', i, i + 2);
     check(typeof normalized.Name === 'string' && normalized.Name === xssPayloads[i], `S8-DataPreservedSafelyAsPlainString-${i}`);
   }
+
+  // 6. 7,510-Row Broad Search & O(1) Person Bucket Regression Guard (prevents O(P^2) browser freeze)
+  const scaleRows = [];
+  for (let i = 0; i < 7510; i++) {
+    scaleRows.push(normalizeRowData({
+      DocNo: String(2000 + i),
+      SellerParty: `Mangesh_${i} Builder`,
+      PurchaserParty: `First_${i} Middle_${i % 400} Surname_${i % 250}`,
+      PropertyDescription: `Flat ${100 + (i % 600)}, Mouje Lohagaon`
+    }, `scale_${i % 13}.xlsx`, 'Sheet1', i, i + 2));
+  }
+  const tBroad = performance.now();
+  const broadHits = executeSmartSearch(scaleRows, [{ column: 'ALL', query: 'm' }], 'AND', false);
+  const broadChips = extractMatchedPeople(broadHits, 'm', 15);
+  const broadTotalMs = Math.round(performance.now() - tBroad);
+  check(broadHits.length === 7510 && broadChips.length === 15, 'S8-Scale7510BroadMatchAndChips');
+  check(broadTotalMs < 2500, `S8-Scale7510BroadUnder2.5s: took ${broadTotalMs}ms`);
 }
 
 console.log('\n========================================================================');

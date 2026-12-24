@@ -251,7 +251,7 @@ export function enrichRow(rawRow) {
     rateSqft = Math.round(consAmt / carpetSqft);
   }
 
-  return {
+  const enrichedObj = {
     ...rawRow,
     ...(formattedRegDate !== undefined ? { registrationdate: formattedRegDate } : {}),
     society,
@@ -268,4 +268,14 @@ export function enrichRow(rawRow) {
     sellerparty: cleanParties(sellerParty),
     purchaserparty: cleanParties(purchaserParty)
   };
+  try {
+    Object.defineProperty(enrichedObj, '_isEnriched', {
+      value: true,
+      enumerable: false,
+      configurable: true
+    });
+  } catch {
+    // Non-fatal fallback
+  }
+  return enrichedObj;
 }

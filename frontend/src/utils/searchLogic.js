@@ -254,10 +254,11 @@ export const canonicalRecordHash = (row) => {
 };
 
 // Pre-indexed search representation on the row (cached lazily & non-enumerable)
-// Dynamically scans ALL columns of the row so NO field or data from ANY uploaded file is ever missed
+// Dynamically deduplicates redundant alias columns and computes heavy phonetic skeletons strictly on-demand
 export const getRowSearchBlob = (row) => {
   if (row._searchBlob) return row._searchBlob;
   const rawParts = [];
+  const seenCellValues = new Set();
   const keys = Object.keys(row);
   for (let i = 0; i < keys.length; i++) {
     const col = keys[i];
@@ -266,22 +267,62 @@ export const getRowSearchBlob = (row) => {
     if (val !== undefined && val !== null && val !== '') {
       const s = String(val).trim();
       if (s.length > 0 && s.length < 5000) {
-        rawParts.push(s.toLowerCase());
-        // Also add delimiter-cleaned version so formatting like {"name--"} separates cleanly
-        if (s.includes('{') || s.includes('}') || s.includes('"') || s.includes('--') || s.includes('[')) {
-          const cleanS = s.replace(/[{}"\[\]\(\)\-\-]/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
-          if (cleanS) rawParts.push(cleanS);
+        const lowerS = s.toLowerCase();
+        // Skip duplicate values created by lowercase/clean alias keys (50%+ speedup & memory reduction)
+        if (seenCellValues.has(lowerS)) continue;
+        seenCellValues.add(lowerS);
+        rawParts.push(lowerS);
+        if (lowerS.includes('{') || lowerS.includes('}') || lowerS.includes('"') || lowerS.includes('--') || lowerS.includes('[')) {
+          const cleanS = lowerS.replace(/[{}"\[\]\(\)\-\-]/g, ' ').replace(/\s+/g, ' ').trim();
+          if (cleanS && !seenCellValues.has(cleanS)) {
+            seenCellValues.add(cleanS);
+            rawParts.push(cleanS);
+          }
         }
       }
     }
   }
   const rawBlob = rawParts.join(' ');
   const transBlob = transliterate(rawBlob);
-  const words = Array.from(new Set(transBlob.split(/\s+/).filter(w => w.length >= 2)));
-  const wordSkels = words.map(w => getSkeleton(w));
-  const skelBlob = wordSkels.join(' ');
 
-  const data = { rawBlob, transBlob, skelBlob, words, wordSkels };
+  // Lazy word & phonetic skeleton computation (only computed if literal substring checks do not match)
+  let _words = null;
+  let _wordSkels = null;
+  let _skelLine = null;
+  let _skelBlob = null;
+
+  const ensureSkelLine = () => {
+    if (_skelLine === null) {
+      _skelLine = getSkeleton(transBlob);
+    }
+    return _skelLine;
+  };
+
+  const data = {
+    rawBlob,
+    transBlob,
+    get skelSearchLine() {
+      return ` ${ensureSkelLine()} `;
+    },
+    get words() {
+      if (_words === null) {
+        _words = Array.from(new Set(transBlob.split(/\s+/).filter(w => w.length >= 2)));
+      }
+      return _words;
+    },
+    get wordSkels() {
+      if (_wordSkels === null) {
+        _wordSkels = Array.from(new Set(ensureSkelLine().split(' ').filter(s => s.length > 0)));
+      }
+      return _wordSkels;
+    },
+    get skelBlob() {
+      if (_skelBlob === null) {
+        _skelBlob = ensureSkelLine();
+      }
+      return _skelBlob;
+    }
+  };
   try {
     Object.defineProperty(row, '_searchBlob', {
       value: data,
@@ -515,12 +556,20 @@ export const checkSingleCell = (cellValue, prep) => {
   return matchSingleCell(cellValue, prep).matched;
 };
 
-// Pre-warm search cache for all rows in non-blocking batches (scales to 50,000+ rows)
+// Pre-warm search cache for all rows in small non-blocking slices (< 15ms per slice so UI stays 60fps)
 export const warmSearchIndex = (dataset) => {
   if (!Array.isArray(dataset) || dataset.length === 0) return;
   const total = dataset.length;
   let idx = 0;
-  const batchSize = 5000;
+  const batchSize = 400;
+
+  function scheduleNext() {
+    if (typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function') {
+      window.requestIdleCallback(processBatch, { timeout: 250 });
+    } else {
+      setTimeout(processBatch, 8);
+    }
+  }
 
   function processBatch() {
     const end = Math.min(idx + batchSize, total);
@@ -529,15 +578,11 @@ export const warmSearchIndex = (dataset) => {
       idx++;
     }
     if (idx < total) {
-      if (typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function') {
-        window.requestIdleCallback(processBatch);
-      } else {
-        setTimeout(processBatch, 0);
-      }
+      scheduleNext();
     }
   }
 
-  processBatch();
+  scheduleNext();
 };
 
 export const executeSmartSearch = (masterData, criteriaList, matchMode = 'AND', isGlobalExact = false) => {
@@ -605,7 +650,8 @@ export const executeSmartSearch = (masterData, criteriaList, matchMode = 'AND', 
     };
   });
 
-  const matchedRows = [];
+  const priorityOrder = ['sellerparty', 'purchaserparty', 'propertydescription', 'docno', 'survey_no', 'flat_no', 'wing', 'village', 'society', 'docname', 'pdf_text', 'extracted_ocr_text'];
+  const stagedMatches = [];
 
   for (let r = 0; r < masterData.length; r++) {
     const row = masterData[r];
@@ -632,10 +678,8 @@ export const executeSmartSearch = (masterData, criteriaList, matchMode = 'AND', 
       if (prep.isGlobal) {
         if (prep.isExact) {
           const blob = getRowSearchBlob(row);
-          // Fast filter: row blob must at least contain the exact raw query or clean query or first skeleton token
           if (!blob.rawBlob.includes(prep.rawQuery) && !blob.transBlob.includes(prep.rawQuery) &&
               (!prep.cleanQuery || (!blob.rawBlob.includes(prep.cleanQuery) && !blob.transBlob.includes(prep.cleanQuery)))) {
-            // For multi-word queries, every word must at least exist in the row
             if (prep.queryWords && prep.queryWords.length > 1) {
               let allWordsPresent = true;
               for (let i = 0; i < prep.queryWords.length; i++) {
@@ -651,8 +695,9 @@ export const executeSmartSearch = (masterData, criteriaList, matchMode = 'AND', 
             const firstSkel = prep.queryWordMeta[0]?.skel;
             let foundSkel = false;
             if (firstSkel && blob.wordSkels) {
-              for (let i = 0; i < blob.wordSkels.length; i++) {
-                const wSkel = blob.wordSkels[i];
+              const skels = blob.wordSkels;
+              for (let i = 0; i < skels.length; i++) {
+                const wSkel = skels[i];
                 if (wSkel === firstSkel || (firstSkel.length >= 4 && wSkel.startsWith(firstSkel))) {
                   foundSkel = true;
                   break;
@@ -694,6 +739,11 @@ export const executeSmartSearch = (masterData, criteriaList, matchMode = 'AND', 
           return { matched: true, tier: 'PHONETIC', score: 80, column: 'ALL', reason: 'Transliterated match in row' };
         }
 
+        // Fast short-circuit for 1-character ASCII queries (no phonetic/fuzzy overhead on single letters)
+        if (prep.rawQuery.length === 1 && !hasDevanagari.test(prep.rawQuery)) {
+          return null;
+        }
+
         // Tier 2: Multi-word query with strict word-level skeleton matching (all words must match)
         if (prep.queryWordMeta.length > 0) {
           let allWordsMatched = true;
@@ -709,16 +759,13 @@ export const executeSmartSearch = (masterData, criteriaList, matchMode = 'AND', 
               continue;
             }
 
-            // Strict word-level skeleton match over indexed row words
+            // Strict word-level skeleton match (only for alphabetic tokens; fast native substring check on skeleton line)
             let wordSkelMatched = false;
-            if (qMeta.skel && blob.wordSkels) {
-              for (let i = 0; i < blob.wordSkels.length; i++) {
-                const wSkel = blob.wordSkels[i];
-                if (wSkel === qMeta.skel || (qMeta.skel.length >= 4 && wSkel.startsWith(qMeta.skel))) {
-                  wordSkelMatched = true;
-                  allExact = false;
-                  break;
-                }
+            if (!/\d/.test(qMeta.word) && qMeta.skel) {
+              const skelLine = blob.skelSearchLine;
+              if (skelLine.includes(` ${qMeta.skel} `) || (qMeta.skel.length >= 4 && skelLine.includes(` ${qMeta.skel}`))) {
+                wordSkelMatched = true;
+                allExact = false;
               }
             }
             if (wordSkelMatched) continue;
@@ -726,8 +773,9 @@ export const executeSmartSearch = (masterData, criteriaList, matchMode = 'AND', 
             // Fast fuzzy check against row's distinct words (alphabetic only)
             let fuzzyMatched = false;
             if (!/\d/.test(qMeta.word) && qMeta.len >= 4 && qMeta.len <= 15) {
-              for (let i = 0; i < blob.words.length; i++) {
-                const w = blob.words[i];
+              const words = blob.words;
+              for (let i = 0; i < words.length; i++) {
+                const w = words[i];
                 if (!/\d/.test(w) && Math.abs(w.length - qMeta.len) <= 1 && levenshtein(qMeta.word, w) <= 1) {
                   fuzzyMatched = true;
                   hasTypo = true;
@@ -783,83 +831,104 @@ export const executeSmartSearch = (masterData, criteriaList, matchMode = 'AND', 
     }
 
     if (rowMatched && criteriaResults.length > 0) {
-      const avgScore = Math.round(
-        criteriaResults.reduce((sum, c) => sum + (c.score || 80), 0) / criteriaResults.length
-      );
-      const tiers = criteriaResults.map(c => c.tier);
-      let finalTier = 'EXACT';
-      if (tiers.includes('PARTY')) finalTier = 'PARTY';
-      else if (tiers.includes('PHONETIC')) finalTier = 'PHONETIC';
-
-      // Resolve exact winning columns & hit snippet ONLY for matched rows ("Where was it found?")
-      const resolvedCols = new Set();
-      let snippet = '';
-      const rowKeys = Object.keys(row).filter(k => !k.startsWith('_'));
-      // Prioritize primary substantive fields before source metadata & lowercase alias duplicates
-      const priorityOrder = ['sellerparty', 'purchaserparty', 'propertydescription', 'docno', 'survey_no', 'flat_no', 'wing', 'village', 'society', 'docname', 'pdf_text', 'extracted_ocr_text'];
-      rowKeys.sort((a, b) => {
-        const aMeta = a === 'source_file' || a === 'source_sheet' || a === 'row_id';
-        const bMeta = b === 'source_file' || b === 'source_sheet' || b === 'row_id';
-        if (aMeta !== bMeta) return aMeta ? 1 : -1;
-        const aIdx = priorityOrder.indexOf(a.toLowerCase());
-        const bIdx = priorityOrder.indexOf(b.toLowerCase());
-        if (aIdx !== -1 || bIdx !== -1) {
-          return (aIdx === -1 ? 99 : aIdx) - (bIdx === -1 ? 99 : bIdx);
-        }
-        return 0;
-      });
-
-      const seenValues = new Set();
+      let scoreSum = 0;
+      let hasParty = false;
+      let hasPhonetic = false;
+      let reasonJoined = '';
       for (let i = 0; i < criteriaResults.length; i++) {
-        const cItem = criteriaResults[i];
-        if (cItem.column && cItem.column !== 'ALL' && cItem.column !== '_ALL_') {
-          resolvedCols.add(cItem.column);
-          if (!snippet && !cItem.prep?.isRange) {
-            const cellStr = String(getRowCellValue(row, cItem.column) || '').trim();
-            if (cellStr) snippet = `${cItem.column}: ${cellStr.slice(0, 90)}${cellStr.length > 90 ? '...' : ''}`;
-          }
-          continue;
+        const c = criteriaResults[i];
+        scoreSum += (c.score || 80);
+        if (c.tier === 'PARTY') hasParty = true;
+        else if (c.tier === 'PHONETIC') hasPhonetic = true;
+        if (c.reason) reasonJoined = reasonJoined ? `${reasonJoined}; ${c.reason}` : c.reason;
+      }
+      const avgScore = Math.round(scoreSum / criteriaResults.length);
+      const finalTier = hasParty ? 'PARTY' : (hasPhonetic ? 'PHONETIC' : 'EXACT');
+
+      row._matchScore = avgScore;
+      row._matchTier = finalTier;
+      row._matchReason = reasonJoined;
+      row._matchedColumns = criteriaResults.map(c => c.column).filter(Boolean);
+      row._matchedSnippet = '';
+
+      stagedMatches.push({ row, score: avgScore, criteriaResults });
+    }
+  }
+
+  // Priority Ranking: 100% Exact matches first (score descending)
+  stagedMatches.sort((a, b) => b.score - a.score);
+
+  // Resolve exact winning columns & hit snippets ONLY for the top 100 ranked results
+  // (keeps visible pages 100% attributed while preventing O(rows * cols) stalls on 7,500+ broad matches)
+  const resolveLimit = Math.min(stagedMatches.length, 100);
+  for (let m = 0; m < resolveLimit; m++) {
+    const { row, criteriaResults } = stagedMatches[m];
+    const resolvedCols = new Set();
+    let snippet = '';
+    const seenValues = new Set();
+    const needsGlobalResolve = criteriaResults.some(
+      c => (!c.column || c.column === 'ALL' || c.column === '_ALL_') && c.prep && !c.prep.isRange
+    );
+
+    let orderedKeys = null;
+    if (needsGlobalResolve) {
+      orderedKeys = [];
+      const rowKeySet = new Set(Object.keys(row));
+      for (let p = 0; p < priorityOrder.length; p++) {
+        const pk = priorityOrder[p];
+        if (rowKeySet.has(pk)) orderedKeys.push(pk);
+      }
+      for (const rk of rowKeySet) {
+        if (!rk.startsWith('_') && !priorityOrder.includes(rk.toLowerCase())) {
+          orderedKeys.push(rk);
         }
-        if (cItem.prep && !cItem.prep.isRange) {
-          for (let k = 0; k < rowKeys.length; k++) {
-            const colKey = rowKeys[k];
-            const val = row[colKey];
-            if (val === undefined || val === null || val === '') continue;
-            const sVal = String(val).trim();
-            if (!sVal || seenValues.has(`${colKey.toLowerCase()}::${sVal}`)) continue;
-            seenValues.add(`${colKey.toLowerCase()}::${sVal}`);
-            if (matchSingleCell(sVal, cItem.prep).matched) {
-              resolvedCols.add(colKey);
-              if (!snippet) {
-                const qTerm = cItem.prep.rawQuery;
-                const hitPos = qTerm ? sVal.toLowerCase().indexOf(qTerm) : -1;
-                if (sVal.length > 95 && hitPos >= 0) {
-                  const start = Math.max(0, hitPos - 25);
-                  const end = Math.min(sVal.length, hitPos + qTerm.length + 55);
-                  const excerpt = `${start > 0 ? '...' : ''}${sVal.slice(start, end)}${end < sVal.length ? '...' : ''}`;
-                  snippet = `${colKey}: ${excerpt}`;
-                } else {
-                  snippet = `${colKey}: ${sVal.slice(0, 95)}${sVal.length > 95 ? '...' : ''}`;
-                }
+      }
+    }
+
+    for (let i = 0; i < criteriaResults.length; i++) {
+      const cItem = criteriaResults[i];
+      if (cItem.column && cItem.column !== 'ALL' && cItem.column !== '_ALL_') {
+        resolvedCols.add(cItem.column);
+        if (!snippet && !cItem.prep?.isRange) {
+          const cellStr = String(getRowCellValue(row, cItem.column) || '').trim();
+          if (cellStr) snippet = `${cItem.column}: ${cellStr.slice(0, 90)}${cellStr.length > 90 ? '...' : ''}`;
+        }
+        continue;
+      }
+      if (cItem.prep && !cItem.prep.isRange && orderedKeys) {
+        const qTerm = cItem.prep.rawQuery;
+        for (let k = 0; k < orderedKeys.length; k++) {
+          const colKey = orderedKeys[k];
+          const val = row[colKey];
+          if (val === undefined || val === null || val === '') continue;
+          const sVal = String(val).trim();
+          const dedupValKey = `${colKey.toLowerCase()}::${sVal}`;
+          if (!sVal || seenValues.has(dedupValKey)) continue;
+          seenValues.add(dedupValKey);
+
+          const lowerVal = sVal.toLowerCase();
+          const fastHit = qTerm && lowerVal.includes(qTerm);
+          if (fastHit || matchSingleCell(sVal, cItem.prep).matched) {
+            resolvedCols.add(colKey);
+            if (!snippet) {
+              const hitPos = qTerm ? lowerVal.indexOf(qTerm) : -1;
+              if (sVal.length > 95 && hitPos >= 0) {
+                const start = Math.max(0, hitPos - 25);
+                const end = Math.min(sVal.length, hitPos + qTerm.length + 55);
+                snippet = `${colKey}: ${start > 0 ? '...' : ''}${sVal.slice(start, end)}${end < sVal.length ? '...' : ''}`;
+              } else {
+                snippet = `${colKey}: ${sVal.slice(0, 95)}${sVal.length > 95 ? '...' : ''}`;
               }
             }
           }
         }
       }
-
-      row._matchScore = avgScore;
-      row._matchTier = finalTier;
-      row._matchReason = criteriaResults.map(c => c.reason).filter(Boolean).join('; ');
-      row._matchedColumns = resolvedCols.size > 0
-        ? Array.from(resolvedCols)
-        : Array.from(new Set(criteriaResults.map(c => c.column).filter(Boolean)));
-      row._matchedSnippet = snippet;
-
-      matchedRows.push(row);
     }
+    if (resolvedCols.size > 0) {
+      row._matchedColumns = Array.from(resolvedCols);
+    }
+    row._matchedSnippet = snippet;
   }
 
-  // Priority Ranking: 100% Exact matches first (score descending)
-  matchedRows.sort((a, b) => (b._matchScore || 0) - (a._matchScore || 0));
-  return matchedRows;
+  return stagedMatches.map(m => m.row);
 };

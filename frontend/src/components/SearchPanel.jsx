@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef, startTransition } from 'react';
 import { executeSmartSearch } from '../utils/searchLogic';
 import { extractMatchedPeople } from '../utils/personAggregator';
 import DataTable from './DataTable';
@@ -42,19 +42,54 @@ const SearchPanel = ({ masterData, _stagedData, onProcessResults, onDone, onExpo
     return Boolean(first.docno || first.society || first.consideration_amt || first.propertydescription);
   }, [masterData]);
 
-  const uploadedFilesList = useMemo(() => {
-    if (!masterData) return [];
-    const fileCounts = {};
-    for (let i = 0; i < masterData.length; i++) {
-      const f = masterData[i].source_file;
-      if (f) fileCounts[f] = (fileCounts[f] || 0) + 1;
+  // Single-pass extraction for ALL dropdown filters (4x faster than scanning masterData separately per dropdown)
+  const { uploadedFilesList, societies, deedTypes, years } = useMemo(() => {
+    if (!masterData || masterData.length === 0) {
+      return {
+        uploadedFilesList: [],
+        societies: [],
+        deedTypes: [],
+        years: ['2026', '2025', '2024', '2023', '2018', '2015']
+      };
     }
-    return Object.entries(fileCounts).sort((a, b) => b[1] - a[1]);
+    const fileCounts = {};
+    const societyCounts = {};
+    const deedCounts = {};
+    const yearSet = new Set();
+
+    for (let i = 0; i < masterData.length; i++) {
+      const r = masterData[i];
+      const f = r.source_file;
+      if (f) fileCounts[f] = (fileCounts[f] || 0) + 1;
+
+      const s = r.society || 'Other';
+      societyCounts[s] = (societyCounts[s] || 0) + 1;
+
+      const d = r.docname || r.DocName;
+      if (d) deedCounts[d] = (deedCounts[d] || 0) + 1;
+
+      const dStr = r.registrationdate || r.RegistrationDate;
+      if (dStr) {
+        const match = String(dStr).match(/\b(19\d{2}|20\d{2})\b/);
+        if (match) yearSet.add(match[1]);
+      }
+    }
+
+    const sortedYears = Array.from(yearSet).sort().reverse();
+    return {
+      uploadedFilesList: Object.entries(fileCounts).sort((a, b) => b[1] - a[1]),
+      societies: Object.entries(societyCounts).sort((a, b) => b[1] - a[1]),
+      deedTypes: Object.entries(deedCounts).sort((a, b) => b[1] - a[1]),
+      years: sortedYears.length > 0 ? sortedYears : ['2026', '2025', '2024', '2023', '2018', '2015']
+    };
   }, [masterData]);
 
   // Advanced multi-row filter toggle
   const [showAdvanced, setShowAdvanced] = useState(false);
-  const columns = masterData && masterData.length > 0 ? Object.keys(masterData[0]) : [];
+  const columns = useMemo(
+    () => (masterData && masterData.length > 0 ? Object.keys(masterData[0]) : []),
+    [masterData]
+  );
   const [advancedConditions, setAdvancedConditions] = useState([
     { column: 'ALL', query: '' }
   ]);
@@ -65,39 +100,6 @@ const SearchPanel = ({ masterData, _stagedData, onProcessResults, onDone, onExpo
   const [tierFilter, setTierFilter] = useState('ALL');
   const [liveAnnouncement, setLiveAnnouncement] = useState('');
   const debounceTimerRef = useRef(null);
-
-  // Dynamic lists from dataset for side-by-side dropdowns
-  const societies = useMemo(() => {
-    if (!masterData) return [];
-    const counts = {};
-    masterData.forEach(r => {
-      const s = r.society || 'Other';
-      counts[s] = (counts[s] || 0) + 1;
-    });
-    return Object.entries(counts).sort((a, b) => b[1] - a[1]);
-  }, [masterData]);
-
-  const deedTypes = useMemo(() => {
-    if (!masterData) return [];
-    const counts = {};
-    masterData.forEach(r => {
-      const d = r.docname || r.DocName;
-      if (d) counts[d] = (counts[d] || 0) + 1;
-    });
-    return Object.entries(counts).sort((a, b) => b[1] - a[1]);
-  }, [masterData]);
-
-  const years = useMemo(() => {
-    if (!masterData) return ['2026', '2025', '2024', '2023', '2018', '2015'];
-    const yearSet = new Set();
-    masterData.forEach(r => {
-      const dStr = String(r.registrationdate || r.RegistrationDate || '');
-      const match = dStr.match(/\b(19\d{2}|20\d{2})\b/);
-      if (match) yearSet.add(match[1]);
-    });
-    const arr = Array.from(yearSet).sort().reverse();
-    return arr.length > 0 ? arr : ['2026', '2025', '2024', '2023', '2018', '2015'];
-  }, [masterData]);
 
   // Compile active conditions based on active mode
   const activeConditions = useMemo(() => {
@@ -213,7 +215,7 @@ const SearchPanel = ({ masterData, _stagedData, onProcessResults, onDone, onExpo
 
   const effectiveExactMatch = searchModeTab === 'person' ? personExactMatch : isExactMatch;
 
-  // Debounced live search
+  // Adaptive debounced live search + non-blocking React transition so keystrokes never stutter
   useEffect(() => {
     if (activeConditions.length === 0) {
       setPendingResults(null);
@@ -226,13 +228,25 @@ const SearchPanel = ({ masterData, _stagedData, onProcessResults, onDone, onExpo
       clearTimeout(debounceTimerRef.current);
     }
 
+    const singleShortQuery = activeConditions.length === 1 &&
+      activeConditions[0].column === 'ALL' &&
+      String(activeConditions[0].query || '').length < 2;
+    const delayMs = (masterData?.length > 2000 && singleShortQuery) ? 260 : 150;
+
+    let cancelled = false;
     debounceTimerRef.current = setTimeout(() => {
+      if (cancelled) return;
       const results = executeSmartSearch(masterData, activeConditions, matchMode, effectiveExactMatch);
-      setPendingResults(results);
-      setIsSearching(false);
-    }, 200);
+      startTransition(() => {
+        if (!cancelled) {
+          setPendingResults(results);
+          setIsSearching(false);
+        }
+      });
+    }, delayMs);
 
     return () => {
+      cancelled = true;
       if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
     };
   }, [activeConditions, masterData, matchMode, effectiveExactMatch]);

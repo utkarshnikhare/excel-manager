@@ -170,8 +170,8 @@ function App() {
   const handleDataParsed = (parsedInfo) => {
     let enriched = [];
     if (parsedInfo && parsedInfo.data) {
-      // Auto-enrich records if needed
-      enriched = parsedInfo.data.map(r => enrichRow(r));
+      // Avoid duplicate regex enrichment when FileUpload already enriched every row
+      enriched = parsedInfo.data.map(r => (r && r._isEnriched ? r : enrichRow(r)));
       const initialNames = parsedInfo.uploadedFileNames || Array.from(new Set(enriched.map(r => r.source_file).filter(Boolean)));
       setMasterData(enriched);
       setFileMeta({
@@ -183,7 +183,7 @@ function App() {
         importSummary: parsedInfo.importSummary || null
       });
     } else if (Array.isArray(parsedInfo)) {
-      enriched = parsedInfo.map(r => enrichRow(r));
+      enriched = parsedInfo.map(r => (r && r._isEnriched ? r : enrichRow(r)));
       setMasterData(enriched);
       setFileMeta(null);
     }
@@ -200,7 +200,7 @@ function App() {
 
   const handleAppendDataParsed = (parsedInfo) => {
     const incomingRaw = parsedInfo?.data ? parsedInfo.data : (Array.isArray(parsedInfo) ? parsedInfo : []);
-    const incomingEnriched = incomingRaw.map(r => enrichRow(r));
+    const incomingEnriched = incomingRaw.map(r => (r && r._isEnriched ? r : enrichRow(r)));
     if (incomingEnriched.length === 0) {
       setShowAddFilesModal(false);
       return;
