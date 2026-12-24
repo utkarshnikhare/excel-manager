@@ -1,10 +1,13 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { executeSmartSearch } from '../utils/searchLogic';
+import { extractMatchedPeople } from '../utils/personAggregator';
 import DataTable from './DataTable';
+import PersonProfileModal from './PersonProfileModal';
 
-const SearchPanel = ({ masterData, _stagedData, onProcessResults, onDone, externalFilter }) => {
+const SearchPanel = ({ masterData, _stagedData, onProcessResults, onDone, onExportExcel, onExportCSV }) => {
   // Search Mode Tab: 'general', 'person', 'property'
   const [searchModeTab, setSearchModeTab] = useState('general');
+  const [selectedPersonName, setSelectedPersonName] = useState(null);
 
   // Main search keyword (General mode)
   const [keyword, setKeyword] = useState('');
@@ -95,13 +98,6 @@ const SearchPanel = ({ masterData, _stagedData, onProcessResults, onDone, extern
     const arr = Array.from(yearSet).sort().reverse();
     return arr.length > 0 ? arr : ['2026', '2025', '2024', '2023', '2018', '2015'];
   }, [masterData]);
-
-  // Sync external filter (e.g. from KPIDashboard society clicks)
-  useEffect(() => {
-    if (externalFilter && externalFilter.column === 'society') {
-      setSelectedSociety(externalFilter.query || '');
-    }
-  }, [externalFilter]);
 
   // Compile active conditions based on active mode
   const activeConditions = useMemo(() => {
@@ -293,6 +289,20 @@ const SearchPanel = ({ masterData, _stagedData, onProcessResults, onDone, extern
     return pendingResults.filter(r => r._matchTier === tierFilter);
   }, [pendingResults, tierFilter]);
 
+  const activePersonQuery = useMemo(() => {
+    if (searchModeTab === 'general') return keyword.trim();
+    if (searchModeTab === 'person') {
+      return [personFirstName, personMiddleName, personLastName].map(s => s.trim()).filter(Boolean).join(' ');
+    }
+    return '';
+  }, [searchModeTab, keyword, personFirstName, personMiddleName, personLastName]);
+
+  const matchedPeople = useMemo(() => {
+    if (!displayedResults || displayedResults.length === 0) return [];
+    // Show person profile pills whenever searching or viewing matched people
+    return extractMatchedPeople(displayedResults, activePersonQuery, 15);
+  }, [displayedResults, activePersonQuery]);
+
   // Accessible search announcement synchronization (avoids excessive announcements while user is actively typing)
   useEffect(() => {
     if (!hasAnyFilter) {
@@ -462,7 +472,7 @@ const SearchPanel = ({ masterData, _stagedData, onProcessResults, onDone, extern
             <input
               type="text"
               className="form-control"
-              placeholder="Type any name (e.g. Dnyandeep, Shlesha, Suryavanshi, Moze, ICICI, 16060)..."
+              placeholder="Type any name (e.g. Swapnil Moze, स्वप्नील मोझे, ICICI, 16060)..."
               value={keyword}
               onChange={(e) => setKeyword(e.target.value)}
               style={{
@@ -1091,7 +1101,7 @@ const SearchPanel = ({ masterData, _stagedData, onProcessResults, onDone, extern
       {/* Loading state */}
       {isSearching && (
         <p style={{ fontSize: '0.85rem', color: 'var(--text-muted)', margin: 0 }}>
-          ⏳ Searching across 3,498 deeds...
+          ⏳ Searching across {(masterData?.length || 0).toLocaleString()} records across all uploaded files...
         </p>
       )}
 
@@ -1109,7 +1119,7 @@ const SearchPanel = ({ masterData, _stagedData, onProcessResults, onDone, extern
             <h3 style={{ margin: 0, fontSize: '1.05rem', color: 'var(--text-main)', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
               <span>🎯 Results:</span>
               <strong style={{ color: pendingResults.length > 0 ? '#3b82f6' : '#f59e0b' }}>
-                {displayedResults.length} Matching Deeds Found
+                {displayedResults.length} Matching {isPropertyDataset ? 'Deeds' : 'Records'} Found
               </strong>
               <span style={{ fontSize: '0.8rem', color: 'var(--text-muted)', fontWeight: 400 }}>
                 (filtered from {masterData?.length || 0} total)
@@ -1221,8 +1231,81 @@ const SearchPanel = ({ masterData, _stagedData, onProcessResults, onDone, extern
             </div>
           )}
 
-          <DataTable data={displayedResults} searchTokens={activeHighlightTokens} />
+          {/* Matched People Quick Profiles: Click any person to see ALL their information across ALL files in one place */}
+          {matchedPeople.length > 0 && (
+            <div style={{
+              background: 'rgba(59, 130, 246, 0.06)',
+              border: '1px solid rgba(59, 130, 246, 0.25)',
+              borderRadius: '10px',
+              padding: '0.85rem 1rem',
+              marginBottom: '0.9rem'
+            }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.4rem', marginBottom: '0.55rem' }}>
+                <span style={{ fontSize: '0.8rem', fontWeight: 700, color: '#1d4ed8' }}>
+                  👤 People Found ({matchedPeople.length}) — Select a name to view all info across all uploaded files in one place:
+                </span>
+              </div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
+                {matchedPeople.map((person) => (
+                  <button
+                    key={person.canonicalKey || person.displayName}
+                    type="button"
+                    onClick={() => setSelectedPersonName(person.displayName)}
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '0.45rem',
+                      padding: '0.45rem 0.85rem',
+                      borderRadius: '8px',
+                      border: '1px solid rgba(59, 130, 246, 0.35)',
+                      background: 'var(--bg-card)',
+                      color: 'var(--text-main)',
+                      cursor: 'pointer',
+                      fontSize: '0.84rem',
+                      fontWeight: 700,
+                      boxShadow: '0 1px 2px rgba(0,0,0,0.05)'
+                    }}
+                    title={`Open unified profile for ${person.displayName} across ${person.files.join(', ')}`}
+                  >
+                    <span>👤 {person.displayName}</span>
+                    <span style={{
+                      fontSize: '0.72rem',
+                      fontWeight: 700,
+                      padding: '0.1rem 0.45rem',
+                      borderRadius: '9999px',
+                      background: 'rgba(59, 130, 246, 0.14)',
+                      color: '#2563eb'
+                    }}>
+                      {person.recordCount} {person.recordCount === 1 ? 'record' : 'records'} • {person.fileCount} {person.fileCount === 1 ? 'file' : 'files'}
+                    </span>
+                    <span style={{ fontSize: '0.76rem', color: '#3b82f6', fontWeight: 700 }}>
+                      Open Profile →
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <DataTable
+            data={displayedResults}
+            allData={masterData}
+            searchTokens={activeHighlightTokens}
+            onExportExcel={onExportExcel}
+            onExportCSV={onExportCSV}
+          />
         </div>
+      )}
+
+      {/* Unified Person Profile Modal triggered from Search matched-people pills */}
+      {selectedPersonName && (
+        <PersonProfileModal
+          personName={selectedPersonName}
+          dataset={masterData}
+          onClose={() => setSelectedPersonName(null)}
+          onExportExcel={onExportExcel}
+          onExportCSV={onExportCSV}
+        />
       )}
 
     </div>

@@ -2,7 +2,7 @@ import React, { useState, useRef } from 'react';
 import { formatINR } from '../utils/propertyParser';
 import { useModalFocus } from '../utils/useModalFocus';
 
-const DeedDetailModal = ({ deed, onClose }) => {
+const DeedDetailModal = ({ deed, onClose, onOpenOriginal }) => {
   const [showRawText, setShowRawText] = useState(false);
   const modalRef = useRef(null);
   const closeButtonRef = useRef(null);
@@ -107,7 +107,9 @@ const DeedDetailModal = ({ deed, onClose }) => {
               {deed.society || 'Verified Property Record'}
             </h2>
             <p style={{ margin: 0, fontSize: '0.85rem', color: 'var(--text-muted)' }}>
-              🏛️ {deed.sroname || 'Sub-Registrar Office'} • {deed.areaname || 'लोहगांव'} (Survey No. 284)
+              🏛️ {deed.sroname || 'Sub-Registrar Office'}
+              {deed.areaname ? ` • ${deed.areaname}` : ''}
+              {deed._sourceRowNumber ? ` • Line / Row #${deed._sourceRowNumber}` : deed._sourcePage ? ` • Page ${deed._sourcePage}` : ''}
             </p>
           </div>
 
@@ -162,7 +164,7 @@ const DeedDetailModal = ({ deed, onClose }) => {
               <div>
                 <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)', textTransform: 'uppercase' }}>SRO Code</span>
                 <div style={{ fontWeight: 700, fontSize: '1.05rem', color: 'var(--text-main)' }}>
-                  Haveli #{deed.srocode || '3'}
+                  {deed.srocode ? `#${deed.srocode}` : 'Not Specified'}
                 </div>
               </div>
             </div>
@@ -243,6 +245,59 @@ const DeedDetailModal = ({ deed, onClose }) => {
                 {deed.propertydescription || 'No description available'}
               </div>
             </div>
+
+            {/* Extra / Remaining Columns from Uploaded File (Guarantees zero missing details) */}
+            {(() => {
+              const coreKeys = new Set([
+                'docno', 'docname', 'registrationdate', 'sroname', 'srocode', 'areaname',
+                'society', 'flat_no', 'flatno', 'carpet_sqft', 'rate_per_sqft',
+                'consideration_amt', 'consideration', 'considerationamt', 'marketvalue',
+                'stampdutypaid', 'registrationfees', 'sellerparty', 'purchaserparty',
+                'propertydescription', 'source_file', 'source_sheet', 'extracted_ocr_text'
+              ]);
+              const seenNorm = new Set();
+              const extras = [];
+              const allKeys = Object.keys(deed).sort((a, b) => {
+                const aM = a !== a.toLowerCase();
+                const bM = b !== b.toLowerCase();
+                return aM === bM ? 0 : (aM ? -1 : 1);
+              });
+              for (const k of allKeys) {
+                if (k.startsWith('_')) continue;
+                const norm = k.toLowerCase().replace(/[\s_\-]+/g, '');
+                if (coreKeys.has(k.toLowerCase()) || coreKeys.has(norm) || seenNorm.has(norm)) continue;
+                seenNorm.add(norm);
+                const val = deed[k];
+                if (val !== undefined && val !== null && val !== '') {
+                  extras.push([k, val]);
+                }
+              }
+              if (extras.length === 0) return null;
+              return (
+                <div>
+                  <span style={{ fontSize: '0.75rem', fontWeight: 700, color: 'var(--text-muted)', textTransform: 'uppercase' }}>
+                    📋 Additional Uploaded Columns ({extras.length})
+                  </span>
+                  <div style={{
+                    marginTop: '0.35rem',
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(auto-fit, minmax(175px, 1fr))',
+                    gap: '0.5rem'
+                  }}>
+                    {extras.map(([k, val]) => (
+                      <div key={k} style={{ background: 'var(--bg-main)', padding: '0.55rem 0.7rem', borderRadius: '6px', border: '1px solid var(--border-color)' }}>
+                        <div style={{ fontSize: '0.68rem', color: 'var(--text-muted)', textTransform: 'uppercase', fontWeight: 700 }}>
+                          {k.replace(/_/g, ' ')}
+                        </div>
+                        <div style={{ fontSize: '0.84rem', fontWeight: 600, color: 'var(--text-main)', wordBreak: 'break-word' }}>
+                          {String(val)}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              );
+            })()}
           </>
         ) : (
           /* Generic Data Sheet Details */
@@ -383,17 +438,35 @@ const DeedDetailModal = ({ deed, onClose }) => {
           display: 'flex',
           justifyContent: 'space-between',
           alignItems: 'center',
+          flexWrap: 'wrap',
+          gap: '0.5rem',
           borderTop: '1px solid var(--border-color)',
           paddingTop: '1rem',
           marginTop: '0.5rem'
         }}>
-          <button
-            onClick={handlePrint}
-            className="btn btn-outline"
-            style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontSize: '0.85rem' }}
-          >
-            🖨️ Print Index-II Slip
-          </button>
+          <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+            <button
+              onClick={handlePrint}
+              className="btn btn-outline"
+              style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontSize: '0.85rem' }}
+            >
+              🖨️ Print Index-II Slip
+            </button>
+            {onOpenOriginal && (
+              <button
+                type="button"
+                onClick={() => {
+                  const target = deed;
+                  onClose();
+                  onOpenOriginal(target);
+                }}
+                className="btn btn-outline"
+                style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontSize: '0.85rem', borderColor: '#3b82f6', color: '#2563eb' }}
+              >
+                📂 Open Original File
+              </button>
+            )}
+          </div>
           <button
             onClick={onClose}
             className="btn btn-primary"

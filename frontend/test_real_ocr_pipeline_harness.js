@@ -113,7 +113,7 @@ function evaluateExtraction(extracted, gt) {
   // 1. Document Number (Critical Primary Key)
   if (extracted.docno === gt.docno) {
     metrics.docno.em = true;
-  } else if (!extracted.docno || extracted._fieldConfidence?.docno === 'INFERRED_DEFAULT') {
+  } else if (!extracted.docno || extracted._fieldConfidence?.docno === 'MISSING' || extracted._fieldConfidence?.docno === 'INFERRED_DEFAULT') {
     metrics.docno.errorType = 'TYPE_B_PARSER_OR_TOKEN_ABSENCE';
     metrics.isCriticalError = true;
   } else {

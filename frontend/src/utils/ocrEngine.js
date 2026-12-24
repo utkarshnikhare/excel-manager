@@ -65,6 +65,61 @@ export async function terminateOcrWorker() {
   }
 }
 
+// Contrast-stretch & grayscale preprocessing for cleaner Devanagari/English OCR on noisy or faded scans
+export function preprocessCanvasForOcr(canvas) {
+  if (!canvas || typeof canvas.getContext !== 'function') return canvas;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true }) || canvas.getContext('2d');
+  if (!ctx || !canvas.width || !canvas.height) return canvas;
+
+  try {
+    const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    const data = imgData.data;
+    const pixelCount = canvas.width * canvas.height;
+    const hist = new Uint32Array(256);
+    const gray = new Uint8Array(pixelCount);
+
+    for (let i = 0, p = 0; i < data.length; i += 4, p++) {
+      const luma = Math.round(0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]);
+      gray[p] = luma;
+      hist[luma]++;
+    }
+
+    // 2nd to 98th percentile linear contrast stretch
+    const lowTarget = Math.floor(pixelCount * 0.02);
+    const highTarget = Math.floor(pixelCount * 0.98);
+    let cum = 0;
+    let minVal = 0;
+    let maxVal = 255;
+    for (let v = 0; v < 256; v++) {
+      cum += hist[v];
+      if (cum >= lowTarget) {
+        minVal = v;
+        break;
+      }
+    }
+    cum = 0;
+    for (let v = 255; v >= 0; v--) {
+      cum += hist[v];
+      if (cum >= pixelCount - highTarget) {
+        maxVal = v;
+        break;
+      }
+    }
+
+    const range = Math.max(16, maxVal - minVal);
+    for (let i = 0, p = 0; i < data.length; i += 4, p++) {
+      const stretched = Math.max(0, Math.min(255, Math.round(((gray[p] - minVal) * 255) / range)));
+      data[i] = stretched;
+      data[i + 1] = stretched;
+      data[i + 2] = stretched;
+    }
+    ctx.putImageData(imgData, 0, 0);
+  } catch (err) {
+    console.warn('Canvas OCR preprocessing skipped:', err);
+  }
+  return canvas;
+}
+
 // Render a single PDF.js page onto an HTML canvas at high resolution for OCR
 export async function renderPdfPageToCanvas(pdfPage, scale = 2.0) {
   if (typeof document === 'undefined') return null;
@@ -79,9 +134,15 @@ export async function renderPdfPageToCanvas(pdfPage, scale = 2.0) {
 
 // Perform client-side OCR on an image (File, Blob, or HTMLCanvasElement)
 export async function recognizeImage(imageSource, options = {}) {
-  const { onProgress, languages = 'mar+eng' } = options;
+  const { onProgress, languages = 'mar+eng', signal = null } = options;
+  if (signal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
   try {
     const worker = await getOrCreateOcrWorker(languages, onProgress);
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
     const result = await worker.recognize(imageSource);
     return {
       success: true,
@@ -90,6 +151,7 @@ export async function recognizeImage(imageSource, options = {}) {
       words: result.data.words || []
     };
   } catch (err) {
+    if (err?.name === 'AbortError') throw err;
     console.warn('Image OCR failed:', err);
     return {
       success: false,
@@ -100,28 +162,39 @@ export async function recognizeImage(imageSource, options = {}) {
   }
 }
 
-// Perform client-side multi-page scanned PDF OCR
-export async function ocrScannedPdf(pdfDoc, fileName, onProgress) {
+// Perform client-side multi-page scanned PDF OCR across ALL pages (zero hidden page truncation)
+export async function ocrScannedPdf(pdfDoc, fileName, onProgressOrOptions) {
+  const isFn = typeof onProgressOrOptions === 'function';
+  const onProgress = isFn ? onProgressOrOptions : onProgressOrOptions?.onProgress || null;
+  const signal = isFn ? null : onProgressOrOptions?.signal || null;
+
   const numPages = pdfDoc.numPages;
   const pageOcrResults = [];
   let combinedOcrText = '';
   let totalConfidence = 0;
 
   try {
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
     const worker = await getOrCreateOcrWorker('mar+eng', onProgress);
 
-    for (let pageNum = 1; pageNum <= Math.min(numPages, 10); pageNum++) {
+    for (let pageNum = 1; pageNum <= numPages; pageNum++) {
+      if (signal?.aborted) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
       if (onProgress) {
         onProgress({
           status: 'rendering_page',
           progress: Math.round(((pageNum - 1) / numPages) * 100),
-          detail: `Rendering Page ${pageNum} of ${numPages} for OCR...`
+          detail: `OCR Scanning Page ${pageNum} of ${numPages}...`
         });
       }
 
       const page = await pdfDoc.getPage(pageNum);
       const canvas = await renderPdfPageToCanvas(page, 2.0);
       if (!canvas) continue;
+      preprocessCanvasForOcr(canvas);
 
       const result = await worker.recognize(canvas);
       const pageText = result.data.text || '';
@@ -134,11 +207,12 @@ export async function ocrScannedPdf(pdfDoc, fileName, onProgress) {
       totalConfidence += (result.data.confidence || 0);
     }
 
+    const pageTexts = pageOcrResults.map(r => r.text);
     const avgConfidence = pageOcrResults.length > 0 ? Math.round(totalConfidence / pageOcrResults.length) : 0;
 
     // Check if recognized text contains Index-II deed markers
     if (combinedOcrText.includes('दस्त') || combinedOcrText.includes('नोंदणी') || combinedOcrText.includes('मोबदला') || combinedOcrText.includes('खरेदी') || combinedOcrText.includes('Index')) {
-      const parsedRecords = parseIgrIndex2Text(combinedOcrText, fileName);
+      const parsedRecords = parseIgrIndex2Text(combinedOcrText, fileName, pageTexts);
       return parsedRecords.map(rec => {
         const parserScore = rec._confidenceScore || 0;
         const parserCertainty = rec._extractionCertainty || 'UNCERTAIN';
@@ -161,50 +235,64 @@ export async function ocrScannedPdf(pdfDoc, fileName, onProgress) {
           _isLowConfidenceOcr: isLowConfidence,
           _ocrAdvisory: isLowConfidence ? 'Advisory: Low OCR confidence or incomplete deed field extraction. Please verify against physical registered deed.' : null,
           _rawText: combinedOcrText.trim(),
-          _ocrTextSnippet: combinedOcrText.slice(0, 300)
+          _ocrTextSnippet: combinedOcrText.slice(0, 300),
+          _pageCount: numPages,
+          _pagesScanned: pageOcrResults.length
         };
       });
     }
 
-    // Generic scanned PDF OCR record
-    return [{
-      docno: 'SCANNED_OCR_DOC',
-      registrationdate: '—',
-      docname: 'Scanned Document (OCR Processed)',
-      sroname: '—',
+    // Generic scanned PDF OCR record (split page-by-page without fabricating party/docno fields)
+    return pageOcrResults.map((pr, idx) => ({
+      docno: '',
+      registrationdate: '',
+      docname: `Scanned Page ${pr.page} (OCR Processed)`,
+      sroname: '',
       consideration_amt: 0,
       marketvalue: 0,
       stampdutypaid: 0,
       registrationfees: 0,
-      sellerparty: 'Extracted via OCR',
-      purchaserparty: 'Extracted via OCR',
-      propertydescription: combinedOcrText.trim().slice(0, 500) || 'Scanned document processed via local OCR. Low textual contrast detected.',
+      sellerparty: '',
+      purchaserparty: '',
+      propertydescription: pr.text.trim().slice(0, 1000) || 'Scanned page processed via local OCR. Low textual contrast detected.',
       source_file: fileName,
       source_sheet: 'Scanned_PDF_OCR',
+      _extractionSource: 'LOCAL_WASM_OCR',
+      _extractionStatus: pr.text.trim() ? 'SUCCESS' : 'INCOMPLETE',
       _ocrStatus: 'OCR_SUCCESS',
       _ocrEngine: 'Tesseract.js (mar+eng Offline WASM)',
-      _ocrConfidence: avgConfidence,
-      _pageCount: numPages
-    }];
+      _ocrConfidence: Math.round(pr.confidence || avgConfidence),
+      _ocrCertainty: (pr.confidence || avgConfidence) >= 70 && pr.text.trim().length > 20 ? 'MEDIUM' : 'UNCERTAIN',
+      _extractionCertainty: (pr.confidence || avgConfidence) >= 70 && pr.text.trim().length > 20 ? 'MEDIUM' : 'UNCERTAIN',
+      _isLowConfidenceOcr: (pr.confidence || avgConfidence) < 60,
+      _rawText: pr.text.trim(),
+      _sourcePage: pr.page,
+      _deedIndex: idx + 1,
+      _pageCount: numPages,
+      _pagesScanned: pageOcrResults.length
+    }));
   } catch (err) {
+    if (err?.name === 'AbortError') throw err;
     console.warn('Scanned PDF OCR failed:', err);
     return [{
-      docno: 'SCANNED_DOC',
-      registrationdate: '—',
+      docno: '',
+      registrationdate: '',
       docname: 'Scanned Document (OCR Failed/Unavailable)',
-      sroname: '—',
+      sroname: '',
       consideration_amt: 0,
       marketvalue: 0,
       stampdutypaid: 0,
       registrationfees: 0,
-      sellerparty: 'Scanned Image / OCR Incomplete',
-      purchaserparty: 'Scanned Image / OCR Incomplete',
+      sellerparty: '',
+      purchaserparty: '',
       propertydescription: `This PDF (${fileName}, ${numPages} page${numPages > 1 ? 's' : ''}) appears to be a scanned image with no embedded digital text layer. OCR fallback failed or language data was unavailable: ${err.message}`,
       source_file: fileName,
       source_sheet: 'Scanned_PDF',
       _extractionStatus: 'SCANNED_NEEDS_OCR',
+      _extractionCertainty: 'UNCERTAIN',
       _isWarning: true,
-      _pageCount: numPages
+      _pageCount: numPages,
+      _pagesScanned: pageOcrResults.length
     }];
   }
 }

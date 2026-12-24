@@ -1,26 +1,100 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import './App.css'; 
 import Header from './components/Header';
 import FileUpload from './components/FileUpload';
 import SearchPanel from './components/SearchPanel';
 import DataTable from './components/DataTable';
-import KPIDashboard from './components/KPIDashboard';
 import ErrorBoundary from './components/ErrorBoundary';
-import { hashRecord, warmSearchIndex } from './utils/searchLogic';
+import { hashRecord, canonicalRecordHash, warmSearchIndex } from './utils/searchLogic';
 import { enrichRow } from './utils/propertyParser';
 import { saveWorkspace, loadWorkspace, clearWorkspace } from './utils/workspaceStorage';
+import { useModalFocus } from './utils/useModalFocus';
+import { clearOriginalFiles } from './utils/originalFileRegistry';
+
+function AddFilesModal({ onClose, onDataParsed }) {
+  const modalRef = useRef(null);
+  const closeBtnRef = useRef(null);
+  useModalFocus({ modalRef, onClose, initialFocusRef: closeBtnRef });
+
+  return (
+    <div
+      onClick={onClose}
+      style={{
+        position: 'fixed',
+        top: 0,
+        left: 0,
+        right: 0,
+        bottom: 0,
+        backgroundColor: 'rgba(0, 0, 0, 0.65)',
+        backdropFilter: 'blur(3px)',
+        display: 'flex',
+        justifyContent: 'center',
+        alignItems: 'center',
+        zIndex: 9998,
+        padding: '1rem'
+      }}
+    >
+      <div
+        ref={modalRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label="Add More Files to Workspace"
+        tabIndex={-1}
+        onClick={(e) => e.stopPropagation()}
+        style={{
+          outline: 'none',
+          background: 'var(--bg-card)',
+          borderRadius: '14px',
+          width: '100%',
+          maxWidth: '760px',
+          maxHeight: '90vh',
+          overflowY: 'auto',
+          border: '1px solid var(--border-color)',
+          boxShadow: '0 20px 40px rgba(0,0,0,0.28)',
+          padding: '1.25rem',
+          position: 'relative'
+        }}
+      >
+        <button
+          ref={closeBtnRef}
+          type="button"
+          onClick={onClose}
+          aria-label="Close Add Files Modal"
+          title="Close Modal (Esc)"
+          style={{
+            position: 'absolute',
+            top: '1rem',
+            right: '1rem',
+            background: 'var(--bg-main)',
+            border: '1px solid var(--border-color)',
+            borderRadius: '6px',
+            padding: '0.35rem 0.65rem',
+            fontWeight: 700,
+            cursor: 'pointer',
+            color: 'var(--text-muted)'
+          }}
+        >
+          ✕
+        </button>
+        <FileUpload onDataParsed={onDataParsed} isAppendMode />
+      </div>
+    </div>
+  );
+}
 
 function App() {
   const [masterData, setMasterData] = useState(null);
-  const [fileMeta, setFileMeta] = useState(null); // { workbook, sheetNames, activeSheet, fileName }
+  const [fileMeta, setFileMeta] = useState(null); // { workbook, sheetNames, activeSheet, fileName, uploadedFileNames }
   const [stagedData, setStagedData] = useState([]);
   const [isDone, setIsDone] = useState(false); 
   const [theme, setTheme] = useState('light'); 
-  const [activeSociety, setActiveSociety] = useState('');
   const [viewMode, setViewMode] = useState('search'); // 'search' or 'explore'
   const [savedWorkspacePrompt, setSavedWorkspacePrompt] = useState(null);
   const [isSavingWorkspace, setIsSavingWorkspace] = useState(false);
   const [saveToast, setSaveToast] = useState('');
+  const [showAddFilesModal, setShowAddFilesModal] = useState(false);
+  const [uploadToast, setUploadToast] = useState('');
+  const [showScanReport, setShowScanReport] = useState(false);
 
   // Check for saved workspace in browser IndexedDB on mount
   useEffect(() => {
@@ -56,7 +130,6 @@ function App() {
     setFileMeta(savedWorkspacePrompt.fileMeta);
     setStagedData(savedWorkspacePrompt.stagedData || []);
     setIsDone(false);
-    setActiveSociety('');
     setSavedWorkspacePrompt(null);
     if (savedWorkspacePrompt.masterData.length > 0) {
       setTimeout(() => warmSearchIndex(savedWorkspacePrompt.masterData), 50);
@@ -99,12 +172,15 @@ function App() {
     if (parsedInfo && parsedInfo.data) {
       // Auto-enrich records if needed
       enriched = parsedInfo.data.map(r => enrichRow(r));
+      const initialNames = parsedInfo.uploadedFileNames || Array.from(new Set(enriched.map(r => r.source_file).filter(Boolean)));
       setMasterData(enriched);
       setFileMeta({
         workbook: parsedInfo.workbook,
         sheetNames: parsedInfo.sheetNames || [],
         activeSheet: parsedInfo.activeSheet || '',
-        fileName: parsedInfo.fileName || 'Spreadsheet.xlsx'
+        fileName: parsedInfo.fileName || 'Spreadsheet.xlsx',
+        uploadedFileNames: initialNames,
+        importSummary: parsedInfo.importSummary || null
       });
     } else if (Array.isArray(parsedInfo)) {
       enriched = parsedInfo.map(r => enrichRow(r));
@@ -113,12 +189,70 @@ function App() {
     }
     setStagedData([]);
     setIsDone(false);
-    setActiveSociety('');
 
     // Pre-warm the search cache in background for instant keystroke searches
     if (enriched.length > 0) {
       setTimeout(() => {
         warmSearchIndex(enriched);
+      }, 50);
+    }
+  };
+
+  const handleAppendDataParsed = (parsedInfo) => {
+    const incomingRaw = parsedInfo?.data ? parsedInfo.data : (Array.isArray(parsedInfo) ? parsedInfo : []);
+    const incomingEnriched = incomingRaw.map(r => enrichRow(r));
+    if (incomingEnriched.length === 0) {
+      setShowAddFilesModal(false);
+      return;
+    }
+
+    const existing = Array.isArray(masterData) ? masterData : [];
+    const seen = new Set(existing.map(r => `${r.source_file || ''}::${canonicalRecordHash(r)}`));
+    const newlyAdded = [];
+    for (let i = 0; i < incomingEnriched.length; i++) {
+      const row = incomingEnriched[i];
+      const key = `${row.source_file || ''}::${canonicalRecordHash(row)}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        newlyAdded.push(row);
+      }
+    }
+
+    const mergedData = [...existing, ...newlyAdded];
+    const existingNames = fileMeta?.uploadedFileNames || Array.from(new Set(existing.map(r => r.source_file).filter(Boolean)));
+    const addedNames = parsedInfo?.uploadedFileNames || Array.from(new Set(incomingEnriched.map(r => r.source_file).filter(Boolean)));
+    const allFileNames = Array.from(new Set([...existingNames, ...addedNames]));
+    const mergedSheets = Array.from(new Set([...(fileMeta?.sheetNames || []), ...(parsedInfo?.sheetNames || [])]));
+    const existingFilesSummary = fileMeta?.importSummary?.files || [];
+    const addedFilesSummary = parsedInfo?.importSummary?.files || [];
+    const combinedFilesSummary = [...existingFilesSummary, ...addedFilesSummary];
+
+    setMasterData(mergedData);
+    setFileMeta({
+      workbook: null,
+      sheetNames: mergedSheets,
+      activeSheet: fileMeta?.activeSheet || mergedSheets[0] || 'Consolidated_Records',
+      uploadedFileNames: allFileNames,
+      fileName: allFileNames.length === 1
+        ? allFileNames[0]
+        : `${allFileNames.length} Merged Files (${mergedData.length.toLocaleString()} rows)`,
+      importSummary: combinedFilesSummary.length > 0 ? {
+        total: combinedFilesSummary.length,
+        success: combinedFilesSummary.filter(f => f.status === 'SUCCESS').length,
+        warning: combinedFilesSummary.filter(f => f.status === 'WARNING').length,
+        failed: combinedFilesSummary.filter(f => f.status === 'FAILED').length,
+        cancelled: combinedFilesSummary.filter(f => f.status === 'CANCELLED').length,
+        uncertainRows: combinedFilesSummary.reduce((sum, f) => sum + (f.uncertainCount || 0), 0),
+        files: combinedFilesSummary
+      } : fileMeta?.importSummary || null
+    });
+    setShowAddFilesModal(false);
+    setUploadToast(`✓ Added ${newlyAdded.length.toLocaleString()} new record${newlyAdded.length === 1 ? '' : 's'}`);
+    setTimeout(() => setUploadToast(''), 4000);
+
+    if (mergedData.length > 0) {
+      setTimeout(() => {
+        warmSearchIndex(mergedData);
       }, 50);
     }
   };
@@ -141,7 +275,6 @@ function App() {
     setFileMeta(prev => ({ ...prev, activeSheet: newSheetName }));
     setStagedData([]);
     setIsDone(false);
-    setActiveSociety('');
     setTimeout(() => warmSearchIndex(enriched), 50);
   };
 
@@ -191,8 +324,9 @@ function App() {
     }
   };
 
-  const getExportFilename = (extension) => {
-    const baseName = (fileMeta?.fileName || 'Spreadsheet').replace(/\.[^/.]+$/, "");
+  const getExportFilename = (extension, customBaseName = null) => {
+    const rawBase = customBaseName || (fileMeta?.fileName || 'Spreadsheet').replace(/\.[^/.]+$/, "");
+    const baseName = String(rawBase).replace(/[\\/?*\[\]:]/g, '_');
     const dateStr = new Date().toISOString().slice(0, 10);
     return `Export_${baseName}_${dateStr}.${extension}`;
   };
@@ -222,8 +356,7 @@ function App() {
     return str;
   };
 
-  const handleExportExcel = async () => {
-    const exportData = stagedData.length > 0 ? stagedData : masterData;
+  const exportDatasetToExcel = async (exportData, customBaseName = null) => {
     if (!exportData || exportData.length === 0) {
       alert('No records available to export. Please load files or perform a search.');
       return;
@@ -248,28 +381,41 @@ function App() {
       const workbook = XLSX.utils.book_new();
 
       // Excel sheet name limit: max 31 characters, no invalid chars: \ / ? * [ ] :
-      let rawSheetName = fileMeta?.activeSheet || "Filtered Data";
+      let rawSheetName = customBaseName || fileMeta?.activeSheet || "Filtered Data";
       const sanitizedSheetName = String(rawSheetName)
         .replace(/[\\/?*\[\]:]/g, '_')
         .slice(0, 31) || "Sheet1";
 
       XLSX.utils.book_append_sheet(workbook, worksheet, sanitizedSheetName);
-      XLSX.writeFile(workbook, getExportFilename('xlsx'));
+      XLSX.writeFile(workbook, getExportFilename('xlsx', customBaseName));
     } catch (err) {
       console.error('Failed to export Excel:', err);
       alert('Failed to generate Excel file: ' + err.message);
     }
   };
 
-  const handleExportCSV = () => {
+  const handleExportExcel = async () => {
     const exportData = stagedData.length > 0 ? stagedData : masterData;
+    await exportDatasetToExcel(exportData);
+  };
+
+  const exportDatasetToCSV = (exportData, customBaseName = null) => {
     if (!exportData || exportData.length === 0) {
       alert('No records available to export. Please load files or perform a search.');
       return;
     }
     
+    // Collect union of all non-internal headers across heterogeneous uploaded files
+    const headerSet = new Set();
+    for (let i = 0; i < exportData.length; i++) {
+      const keys = Object.keys(exportData[i]);
+      for (let j = 0; j < keys.length; j++) {
+        if (!keys[j].startsWith('_')) headerSet.add(keys[j]);
+      }
+    }
+    const rawHeaders = Array.from(headerSet);
+
     // Pure high-speed CSV generator with UTF-8 BOM and formula sanitization
-    const rawHeaders = Object.keys(exportData[0]).filter(k => !k.startsWith('_'));
     const rows = [rawHeaders.map(h => `"${String(sanitizeExportValue(h)).replace(/"/g, '""')}"`).join(',')];
     const headers = rawHeaders;
     for (let i = 0; i < exportData.length; i++) {
@@ -285,19 +431,17 @@ function App() {
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.setAttribute("href", url);
-    link.setAttribute("download", getExportFilename('csv'));
+    link.setAttribute("download", getExportFilename('csv', customBaseName));
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
     URL.revokeObjectURL(url);
   };
 
-  // Filtered dataset if activeSociety is selected
-  const displayedMasterData = React.useMemo(() => {
-    if (!masterData) return [];
-    if (!activeSociety) return masterData;
-    return masterData.filter(r => (r.society || '').toLowerCase() === activeSociety.toLowerCase());
-  }, [masterData, activeSociety]);
+  const handleExportCSV = () => {
+    const exportData = stagedData.length > 0 ? stagedData : masterData;
+    exportDatasetToCSV(exportData);
+  };
 
   return (
     <div className="app-layout">
@@ -305,7 +449,7 @@ function App() {
         theme={theme} 
         toggleTheme={toggleTheme} 
         hasData={!!masterData}
-        onGoHome={() => { setMasterData(null); setFileMeta(null); setActiveSociety(''); }}
+        onGoHome={() => { clearOriginalFiles(); setMasterData(null); setFileMeta(null); }}
       />
 
       <main className="main-content">
@@ -370,7 +514,37 @@ function App() {
                   <strong style={{ color: '#3b82f6', fontWeight: 800 }}>{masterData.length.toLocaleString()} rows</strong>
                 </div>
 
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    onClick={() => setShowAddFilesModal(true)}
+                    style={{
+                      padding: '0.35rem 0.75rem',
+                      borderRadius: '6px',
+                      border: '1px solid #10b981',
+                      background: 'rgba(16, 185, 129, 0.1)',
+                      color: '#059669',
+                      fontSize: '0.82rem',
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '0.35rem'
+                    }}
+                    title="Upload additional files and append them into your current searchable workspace"
+                  >
+                    <span>➕</span> Add More Files
+                  </button>
+                  {uploadToast && (
+                    <span style={{
+                      fontSize: '0.78rem',
+                      color: '#16a34a',
+                      fontWeight: 700
+                    }}>
+                      {uploadToast}
+                    </span>
+                  )}
+
                   <button
                     onClick={handleManualSave}
                     disabled={isSavingWorkspace}
@@ -463,13 +637,13 @@ function App() {
                       cursor: 'pointer'
                     }}
                   >
-                    📋 Explore Full Table ({displayedMasterData.length})
+                    📋 Explore Full Table ({masterData.length})
                   </button>
                 </div>
 
                 <button 
                   className="btn btn-outline" 
-                  onClick={() => { setMasterData(null); setFileMeta(null); setActiveSociety(''); }}
+                  onClick={() => { clearOriginalFiles(); setMasterData(null); setFileMeta(null); setShowScanReport(false); }}
                   style={{ 
                     fontSize: '0.85rem', 
                     padding: '0.35rem 0.85rem',
@@ -488,20 +662,98 @@ function App() {
               </div>
             </div>
 
-            {/* Pillar 3 & 4: Visual KPI & Analytics Dashboard */}
-            <KPIDashboard
-              data={masterData}
-              activeSociety={activeSociety}
-              onSelectSociety={(soc) => setActiveSociety(soc)}
-            />
+            {/* File Ingestion Audit & Scan Verification Banner (Item 3) */}
+            {fileMeta?.importSummary?.files?.length > 0 && (
+              <div
+                data-testid="scan-verification-banner"
+                style={{
+                  background: fileMeta.importSummary.failed > 0 || fileMeta.importSummary.warning > 0
+                    ? 'rgba(245, 158, 11, 0.08)'
+                    : 'rgba(16, 185, 129, 0.07)',
+                  border: `1px solid ${fileMeta.importSummary.failed > 0 ? '#ef4444' : fileMeta.importSummary.warning > 0 ? '#f59e0b' : 'rgba(16, 185, 129, 0.35)'}`,
+                  borderRadius: '10px',
+                  padding: '0.65rem 1rem',
+                  fontSize: '0.82rem'
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.6rem' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', flexWrap: 'wrap' }}>
+                    <span style={{ fontWeight: 700, color: 'var(--text-main)' }}>
+                      🛡️ Scan Verification Report:
+                    </span>
+                    <span style={{ color: '#059669', fontWeight: 700 }}>
+                      ✓ {fileMeta.importSummary.success}/{fileMeta.importSummary.total} files complete
+                    </span>
+                    {fileMeta.importSummary.warning > 0 && (
+                      <span style={{ color: '#b45309', fontWeight: 700 }}>
+                        ⚠️ {fileMeta.importSummary.warning} partial/warning
+                      </span>
+                    )}
+                    {fileMeta.importSummary.failed > 0 && (
+                      <span style={{ color: '#dc2626', fontWeight: 700 }}>
+                        ❌ {fileMeta.importSummary.failed} failed
+                      </span>
+                    )}
+                    {fileMeta.importSummary.uncertainRows > 0 && (
+                      <span style={{ color: '#9333ea', fontWeight: 700 }}>
+                        🔍 {fileMeta.importSummary.uncertainRows} uncertain OCR field row(s) flagged
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowScanReport(prev => !prev)}
+                    style={{
+                      background: 'var(--bg-card)',
+                      border: '1px solid var(--border-color)',
+                      borderRadius: '6px',
+                      padding: '0.25rem 0.65rem',
+                      fontSize: '0.76rem',
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                      color: 'var(--text-main)'
+                    }}
+                  >
+                    {showScanReport ? '▲ Hide File Details' : `📋 Inspect ${fileMeta.importSummary.files.length} File(s)`}
+                  </button>
+                </div>
+
+                {showScanReport && (
+                  <div style={{ marginTop: '0.75rem', borderTop: '1px solid var(--border-color)', paddingTop: '0.65rem', display: 'flex', flexDirection: 'column', gap: '0.35rem' }}>
+                    {fileMeta.importSummary.files.map((fs, idx) => (
+                      <div key={idx} style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        flexWrap: 'wrap',
+                        gap: '0.5rem',
+                        background: 'var(--bg-card)',
+                        padding: '0.4rem 0.65rem',
+                        borderRadius: '6px',
+                        border: '1px solid var(--border-color)',
+                        fontSize: '0.78rem'
+                      }}>
+                        <span style={{ fontWeight: 700, color: 'var(--text-main)' }}>
+                          {fs.status === 'SUCCESS' ? '✅' : fs.status === 'WARNING' ? '⚠️' : fs.status === 'CANCELLED' ? '🛑' : '❌'} {fs.name}
+                        </span>
+                        <span style={{ color: 'var(--text-muted)' }}>
+                          <strong>{fs.count.toLocaleString()}</strong> rows • {fs.note}
+                          {fs.uncertainCount > 0 ? ` • ${fs.uncertainCount} uncertain` : ''}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
 
             {viewMode === 'explore' ? (
-              /* Direct Table Explorer for all 3,500 records */
+              /* Direct Table Explorer for all records */
               <div className="card">
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem', flexWrap: 'wrap', gap: '0.5rem' }}>
                   <div>
                     <h3 style={{ margin: 0 }}>
-                      {activeSociety ? `${activeSociety} Deeds` : 'All Registered Property Deeds'} ({displayedMasterData.length} Records)
+                      All Registered Property Deeds ({masterData.length} Records)
                     </h3>
                     <p style={{ margin: '0.2rem 0 0 0', fontSize: '0.85rem', color: 'var(--text-muted)' }}>
                       Click any deed's <strong>Doc #</strong> or <strong>📄 View</strong> button to inspect the full Index-II deed card.
@@ -516,7 +768,12 @@ function App() {
                     </button>
                   </div>
                 </div>
-                <DataTable data={displayedMasterData} />
+                <DataTable
+                  data={masterData}
+                  allData={masterData}
+                  onExportExcel={exportDatasetToExcel}
+                  onExportCSV={exportDatasetToCSV}
+                />
               </div>
             ) : (
               /* Search & Staging Workflow */
@@ -525,9 +782,10 @@ function App() {
                   <SearchPanel 
                     masterData={masterData} 
                     stagedData={stagedData}
-                    externalFilter={activeSociety ? { column: 'society', query: activeSociety } : null}
                     onProcessResults={handleProcessResults}
                     onDone={() => setIsDone(true)}
+                    onExportExcel={exportDatasetToExcel}
+                    onExportCSV={exportDatasetToCSV}
                   />
 
                   {stagedData.length > 0 && (
@@ -542,7 +800,13 @@ function App() {
                           🗑️ Clear All
                         </button>
                       </div>
-                      <DataTable data={stagedData} onDeleteRow={handleDeleteRow} />
+                      <DataTable
+                        data={stagedData}
+                        allData={masterData}
+                        onDeleteRow={handleDeleteRow}
+                        onExportExcel={exportDatasetToExcel}
+                        onExportCSV={exportDatasetToCSV}
+                      />
                     </div>
                   )}
                 </>
@@ -568,6 +832,13 @@ function App() {
         )}
         </ErrorBoundary>
       </main>
+
+      {showAddFilesModal && (
+        <AddFilesModal
+          onClose={() => setShowAddFilesModal(false)}
+          onDataParsed={handleAppendDataParsed}
+        />
+      )}
     </div>
   );
 }

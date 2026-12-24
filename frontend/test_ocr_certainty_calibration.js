@@ -40,7 +40,7 @@ const textWithoutDocNo = `महाराष्ट्र शासन नों�
 मिळकतीचे वर्णन : फ्लॅट क्र. 302, विंग ए, समृद्धी पार्क, कोथरूड, पुणे, चटई क्षेत्र 710 चौ.फूट.`;
 
 const [deedNoDoc] = parseIgrIndex2Text(textWithoutDocNo, 'missing_docno.pdf');
-assert(deedNoDoc._fieldConfidence.docno === 'INFERRED_DEFAULT', 'Field confidence marks docno as INFERRED_DEFAULT');
+assert(deedNoDoc._fieldConfidence.docno === 'MISSING' && deedNoDoc.docno === '', 'Field confidence marks missing docno as MISSING without fabricating fake ID');
 assert(deedNoDoc._confidenceScore <= 65, `Confidence score penalized for missing primary key (actual: ${deedNoDoc._confidenceScore}%)`);
 assert(deedNoDoc._extractionCertainty !== 'HIGH', `Extraction certainty is barred from HIGH when docno is missing (actual: ${deedNoDoc._extractionCertainty})`);
 

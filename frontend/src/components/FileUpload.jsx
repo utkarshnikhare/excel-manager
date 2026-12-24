@@ -1,63 +1,26 @@
-import React, { useState } from 'react';
-import { enrichRow } from '../utils/propertyParser';
+import React, { useState, useRef } from 'react';
 import { parsePdfBuffer } from '../utils/pdfParser';
 import { parseImageFile } from '../utils/imageParser';
+import { canonicalRecordHash } from '../utils/searchLogic';
+import { registerOriginalFile } from '../utils/originalFileRegistry';
+import { propagateMergedCells, detectHeaderRow, normalizeRowData, extractWorksheetRecords } from '../utils/spreadsheetParser';
 import PasswordPromptModal from './PasswordPromptModal';
 
-export function normalizeRowData(rawRow, fileName, sheetName, _rowIdx) {
-  const row = { ...rawRow };
-  row.source_file = fileName;
-  row.source_sheet = sheetName;
+export { propagateMergedCells, detectHeaderRow, normalizeRowData, extractWorksheetRecords };
 
-  // Generate lowercase & clean aliases for every property in rawRow so all schemas are recognized
-  const keys = Object.keys(rawRow);
-  for (let i = 0; i < keys.length; i++) {
-    const k = keys[i];
-    if (k === '' || k.trim() === '') {
-      delete row[k];
-      const fallbackKey = `Column_${i + 1}`;
-      if (row[fallbackKey] === undefined && rawRow[k] !== undefined && rawRow[k] !== '') {
-        row[fallbackKey] = rawRow[k];
-      }
-      continue;
-    }
-    const cleanKey = k.toLowerCase().replace(/[\s_\-]+/g, '');
-    if (cleanKey && row[cleanKey] === undefined) {
-      row[cleanKey] = rawRow[k];
-    }
-  }
-
-  // Canonical aliases for real estate & government records
-  if (!row.docno) row.docno = row.doc_no || row.documentno || '';
-  if (!row.docname) row.docname = row.doc_name || row.documentname || '';
-  if (!row.sellerparty) row.sellerparty = row.seller_party || '';
-  if (!row.purchaserparty) row.purchaserparty = row.purchaser_party || '';
-  if (!row.propertydescription) row.propertydescription = row.property_description || '';
-  if (!row.registrationdate) row.registrationdate = row.registration_date || '';
-  if (!row.sroname) row.sroname = row.sro_name || '';
-  if (!row.srocode) row.srocode = row.sro_code || '';
-  if (!row.areaname) row.areaname = row.area_name || '';
-  if (row.consideration_amt === undefined) {
-    row.consideration_amt = row.consideration || row.considerationamt || 0;
-  }
-  if (row.marketvalue === undefined) {
-    row.marketvalue = row.market_value || 0;
-  }
-
-  return enrichRow(row);
-}
-
-const FileUpload = ({ onDataParsed }) => {
+const FileUpload = ({ onDataParsed, isAppendMode = false }) => {
   const [isDragging, setIsDragging] = useState(false);
   const [error, setError] = useState('');
   const [isLoading, setIsLoading] = useState(false);
-  const [progress, setProgress] = useState({ current: 0, total: 0, percent: 0, records: 0, currentFileName: '' });
+  const [progress, setProgress] = useState({ current: 0, total: 0, percent: 0, records: 0, currentFileName: '', detail: '' });
   const [encryptedModalState, setEncryptedModalState] = useState(null);
+  const abortControllerRef = useRef(null);
 
-  // Fast decoder for single file buffer (supports UTF-16LE, UTF-8 BOM, binary xlsx/xls, and HTML exports)
+  // Fast decoder for single file buffer (supports UTF-16LE, UTF-8 with or without BOM, binary xlsx/xls, and HTML exports)
   const parseBufferToWorkbook = (XLSX, arrayBuffer, fileName, password = null) => {
     const data = new Uint8Array(arrayBuffer);
     const isCsv = typeof fileName === 'string' && fileName.toLowerCase().endsWith('.csv');
+    const isTextFormat = typeof fileName === 'string' && /\.(csv|tsv|txt)$/i.test(fileName);
     const readOpts = { cellDates: false, ...(isCsv ? { raw: true } : {}) };
 
     // If password provided, decrypt directly
@@ -76,7 +39,7 @@ const FileUpload = ({ onDataParsed }) => {
       }
     }
 
-    // Strategy 2: UTF-8 BOM (0xEF 0xBB 0xBF)
+    // Strategy 2: UTF-8 BOM (0xEF 0xBB 0xBF) or BOM-less valid UTF-8 text spreadsheets (.csv / .tsv / .txt)
     if (data.length >= 3 && data[0] === 0xEF && data[1] === 0xBB && data[2] === 0xBF) {
       try {
         const textDecoder = new TextDecoder('utf-8');
@@ -84,6 +47,14 @@ const FileUpload = ({ onDataParsed }) => {
         return XLSX.read(text, { type: 'string', ...readOpts });
       } catch {
         // Fall through to binary decoder
+      }
+    } else if (isTextFormat) {
+      try {
+        const utf8Decoder = new TextDecoder('utf-8', { fatal: true });
+        const text = utf8Decoder.decode(data);
+        return XLSX.read(text, { type: 'string', ...readOpts });
+      } catch {
+        // Legacy non-UTF-8 text encoding: fall through to default SheetJS array reader
       }
     }
 
@@ -108,14 +79,23 @@ const FileUpload = ({ onDataParsed }) => {
     return msg.includes('password') || msg.includes('encrypt') || msg.includes('protected');
   };
 
+  const handleCancelProcessing = (e) => {
+    if (e) e.stopPropagation();
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+    }
+  };
+
   // High-Capacity Multi-File Ingestion Pipeline (Handles 50+ files smoothly)
   const processFiles = async (fileList) => {
     setError('');
     if (!fileList || fileList.length === 0) return;
 
     const files = Array.from(fileList);
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
     setIsLoading(true);
-    setProgress({ current: 0, total: files.length, percent: 0, records: 0, currentFileName: '' });
+    setProgress({ current: 0, total: files.length, percent: 0, records: 0, currentFileName: '', detail: '' });
 
     try {
       const XLSX = await import('xlsx');
@@ -125,6 +105,17 @@ const FileUpload = ({ onDataParsed }) => {
       const fileSummary = [];
 
       for (let i = 0; i < files.length; i++) {
+        if (controller.signal.aborted) {
+          fileSummary.push({
+            name: files[i].name,
+            status: 'CANCELLED',
+            count: 0,
+            uncertainCount: 0,
+            note: 'Cancelled by user'
+          });
+          continue;
+        }
+
         const file = files[i];
         const lowerName = file.name.toLowerCase();
 
@@ -133,7 +124,8 @@ const FileUpload = ({ onDataParsed }) => {
           total: files.length,
           percent: Math.round(((i + 1) / files.length) * 100),
           records: combinedData.length,
-          currentFileName: file.name
+          currentFileName: file.name,
+          detail: ''
         });
 
         // Yield execution to browser render loop so UI progress updates silky smooth
@@ -146,8 +138,20 @@ const FileUpload = ({ onDataParsed }) => {
         // -------------------------------------------------------------
         if (lowerName.endsWith('.pdf')) {
           try {
-            const pdfRows = await parsePdfBuffer(buffer, file.name);
-            const isWarn = pdfRows.some(r => r._isWarning);
+            registerOriginalFile(file.name, { file, kind: 'pdf' });
+            const pdfRows = await parsePdfBuffer(buffer, file.name, {
+              signal: controller.signal,
+              onProgress: (info) => {
+                setProgress(prev => ({ ...prev, detail: info?.detail || '' }));
+              }
+            });
+            const isWarn = pdfRows.some(r => r._isWarning || r._extractionStatus === 'FAILED');
+            const uncertainCount = pdfRows.filter(
+              r => r._extractionCertainty === 'UNCERTAIN' || r._isLowConfidenceOcr
+            ).length;
+            const pagesTotal = pdfRows[0]?._pageCount || 1;
+            const pagesScanned = pdfRows[0]?._pagesScanned || pagesTotal;
+
             for (let r = 0; r < pdfRows.length; r++) {
               combinedData.push(pdfRows[r]);
             }
@@ -156,11 +160,20 @@ const FileUpload = ({ onDataParsed }) => {
               name: file.name,
               status: isWarn ? 'WARNING' : 'SUCCESS',
               count: pdfRows.length,
-              note: isWarn ? 'Scanned PDF (OCR needed)' : `${pdfRows.length} deed(s) extracted`
+              pagesTotal,
+              pagesScanned,
+              uncertainCount,
+              note: isWarn
+                ? (pdfRows[0]?._extractionStatus === 'FAILED' ? 'PDF parse error' : 'Scanned PDF / incomplete text')
+                : `${pdfRows.length} record(s) across ${pagesScanned}/${pagesTotal} page(s)`
             });
           } catch (pdfErr) {
-            console.warn(`PDF parse error in ${file.name}:`, pdfErr);
-            fileSummary.push({ name: file.name, status: 'FAILED', count: 0, note: pdfErr.message });
+            if (pdfErr?.name === 'AbortError') {
+              fileSummary.push({ name: file.name, status: 'CANCELLED', count: 0, uncertainCount: 0, note: 'Cancelled during PDF/OCR scan' });
+            } else {
+              console.warn(`PDF parse error in ${file.name}:`, pdfErr);
+              fileSummary.push({ name: file.name, status: 'FAILED', count: 0, uncertainCount: 0, note: pdfErr.message });
+            }
           }
           continue;
         }
@@ -170,8 +183,17 @@ const FileUpload = ({ onDataParsed }) => {
         // -------------------------------------------------------------
         if (/\.(png|jpe?g|webp|bmp)$/i.test(lowerName)) {
           try {
-            const imgRows = await parseImageFile(file);
+            registerOriginalFile(file.name, { file, kind: 'image' });
+            const imgRows = await parseImageFile(file, {
+              signal: controller.signal,
+              onProgress: (info) => {
+                setProgress(prev => ({ ...prev, detail: info?.detail || '' }));
+              }
+            });
             const isWarn = imgRows.some(r => r._isWarning);
+            const uncertainCount = imgRows.filter(
+              r => r._extractionCertainty === 'UNCERTAIN' || r._isLowConfidenceOcr
+            ).length;
             for (let r = 0; r < imgRows.length; r++) {
               combinedData.push(imgRows[r]);
             }
@@ -180,11 +202,18 @@ const FileUpload = ({ onDataParsed }) => {
               name: file.name,
               status: isWarn ? 'WARNING' : 'SUCCESS',
               count: imgRows.length,
-              note: isWarn ? 'Metadata recorded (OCR unavailable)' : 'Image OCR processed'
+              pagesTotal: 1,
+              pagesScanned: 1,
+              uncertainCount,
+              note: isWarn ? 'OCR unavailable or empty text' : 'Image OCR processed'
             });
           } catch (imgErr) {
-            console.warn(`Image OCR error in ${file.name}:`, imgErr);
-            fileSummary.push({ name: file.name, status: 'FAILED', count: 0, note: imgErr.message });
+            if (imgErr?.name === 'AbortError') {
+              fileSummary.push({ name: file.name, status: 'CANCELLED', count: 0, uncertainCount: 0, note: 'Cancelled during image OCR' });
+            } else {
+              console.warn(`Image OCR error in ${file.name}:`, imgErr);
+              fileSummary.push({ name: file.name, status: 'FAILED', count: 0, uncertainCount: 0, note: imgErr.message });
+            }
           }
           continue;
         }
@@ -222,26 +251,32 @@ const FileUpload = ({ onDataParsed }) => {
         }
 
         if (!workbook) {
-          fileSummary.push({ name: file.name, status: 'FAILED', count: 0, note: 'Could not decrypt or read workbook' });
+          fileSummary.push({ name: file.name, status: 'FAILED', count: 0, uncertainCount: 0, note: 'Could not decrypt or read workbook' });
           continue;
         }
 
         const currentSheets = workbook?.SheetNames || [];
         if (currentSheets.length === 0) {
-          fileSummary.push({ name: file.name, status: 'FAILED', count: 0, note: 'No sheets found' });
+          fileSummary.push({ name: file.name, status: 'FAILED', count: 0, uncertainCount: 0, note: 'No sheets found' });
           continue;
         }
 
         let fileRowCount = 0;
+        let headerOffsetNotes = [];
+        const originalSheetsData = {};
         for (let s = 0; s < currentSheets.length; s++) {
           const sheetName = currentSheets[s];
-          const rawRows = XLSX.utils.sheet_to_json(workbook.Sheets[sheetName], { defval: "" });
+          const ws = workbook.Sheets[sheetName];
+          const { rows: sheetRows, headerRowOffset, originalSheet } = extractWorksheetRecords(XLSX, ws, workbook, file.name, sheetName);
+          originalSheetsData[sheetName] = originalSheet;
+          if (headerRowOffset > 0) {
+            headerOffsetNotes.push(`${sheetName}: header row ${headerRowOffset + 1}`);
+          }
 
-          for (let r = 0; r < rawRows.length; r++) {
-            const enriched = normalizeRowData(rawRows[r], file.name, sheetName, r);
-            const dedupeKey = enriched.docno 
-              ? `${file.name}_${enriched.srocode || ''}_${enriched.docno}_${enriched.registrationdate || ''}` 
-              : `${file.name}_s${s}_r${r}`;
+          for (let r = 0; r < sheetRows.length; r++) {
+            const enriched = sheetRows[r];
+            // Include full canonical row hash so distinct flats/units sharing a docno are never silently dropped
+            const dedupeKey = `${file.name}_s${s}_${canonicalRecordHash(enriched)}`;
             if (!seenRecords.has(dedupeKey)) {
               seenRecords.add(dedupeKey);
               combinedData.push(enriched);
@@ -253,17 +288,23 @@ const FileUpload = ({ onDataParsed }) => {
             sheetNames.push(sheetName);
           }
         }
+        registerOriginalFile(file.name, { file, kind: 'spreadsheet', sheets: originalSheetsData });
 
         fileSummary.push({
           name: file.name,
-          status: 'SUCCESS',
+          status: fileRowCount > 0 ? 'SUCCESS' : 'WARNING',
           count: fileRowCount,
-          note: `${currentSheets.length} sheet(s)`
+          sheets: currentSheets.length,
+          uncertainCount: 0,
+          note: fileRowCount === 0
+            ? 'Sheet contained 0 data rows'
+            : `${currentSheets.length} sheet(s)${headerOffsetNotes.length ? ` (${headerOffsetNotes[0]})` : ''}`
         });
       }
 
       if (combinedData.length === 0) {
-        setError('No readable records found in the uploaded file(s). Please verify file contents.');
+        const wasCancelled = fileSummary.some(f => f.status === 'CANCELLED');
+        setError(wasCancelled ? 'Scan cancelled before extracting records.' : 'No readable records found in the uploaded file(s). Please verify file contents.');
         setIsLoading(false);
         return;
       }
@@ -275,12 +316,15 @@ const FileUpload = ({ onDataParsed }) => {
         workbook: null,
         sheetNames: sheetNames.length > 0 ? sheetNames : ['Consolidated_Records'],
         activeSheet: sheetNames[0] || 'Consolidated_Records',
+        uploadedFileNames: files.map(f => f.name),
         fileName: files.length === 1 ? files[0].name : `${files.length} Merged Spreadsheets (${combinedData.length.toLocaleString()} rows)`,
         importSummary: {
           total: files.length,
           success: fileSummary.filter(f => f.status === 'SUCCESS').length,
           warning: fileSummary.filter(f => f.status === 'WARNING').length,
           failed: fileSummary.filter(f => f.status === 'FAILED').length,
+          cancelled: fileSummary.filter(f => f.status === 'CANCELLED').length,
+          uncertainRows: fileSummary.reduce((sum, f) => sum + (f.uncertainCount || 0), 0),
           files: fileSummary
         }
       });
@@ -289,6 +333,8 @@ const FileUpload = ({ onDataParsed }) => {
       console.error('File parsing error:', err);
       setIsLoading(false);
       setError(`Failed to read the file(s): ${err.message || 'Check if file format is supported.'}`);
+    } finally {
+      abortControllerRef.current = null;
     }
   };
 
@@ -320,10 +366,12 @@ const FileUpload = ({ onDataParsed }) => {
   return (
     <div style={{ textAlign: 'center', padding: '1rem' }}>
       <h2 className="card-title" style={{ textAlign: 'left', borderBottom: 'none', marginBottom: '0.35rem' }}>
-        📂 Upload Any Spreadsheet & Data Files (50+ Files Supported)
+        {isAppendMode ? '➕ Add More Files to Current Workspace' : '📂 Upload Any Spreadsheet & Data Files (50+ Files Supported)'}
       </h2>
       <p style={{ color: 'var(--text-muted)', fontSize: '0.9rem', marginBottom: '1.5rem', textAlign: 'left' }}>
-        Drag & drop single or bulk spreadsheets (1 to 50+ files supported). Works with any data format (Excel, CSV, TSV, Text). Fast, non-blocking browser engine.
+        {isAppendMode
+          ? 'Select additional Excel, CSV, PDF, or scanned files. New records will be merged into your existing searchable workspace.'
+          : 'Drag & drop single or bulk spreadsheets (1 to 50+ files supported). Works with any data format (Excel, CSV, TSV, Text). Fast, non-blocking browser engine.'}
       </p>
 
       <div 
@@ -366,6 +414,29 @@ const FileUpload = ({ onDataParsed }) => {
               </div>
               <div style={{ fontSize: '0.8rem', color: '#10b981', fontWeight: 600, marginTop: '0.5rem' }}>
                 ⚡ {progress.records.toLocaleString()} unique records compiled systematically
+              </div>
+              {progress.detail && (
+                <div style={{ fontSize: '0.76rem', color: 'var(--text-muted)', marginTop: '0.3rem' }}>
+                  {progress.detail}
+                </div>
+              )}
+              <div style={{ marginTop: '0.85rem' }}>
+                <button
+                  type="button"
+                  onClick={handleCancelProcessing}
+                  style={{
+                    padding: '0.35rem 0.9rem',
+                    borderRadius: '6px',
+                    border: '1px solid #ef4444',
+                    background: 'rgba(239, 68, 68, 0.1)',
+                    color: '#dc2626',
+                    fontWeight: 700,
+                    fontSize: '0.8rem',
+                    cursor: 'pointer'
+                  }}
+                >
+                  🛑 Cancel Scan
+                </button>
               </div>
             </div>
           </div>

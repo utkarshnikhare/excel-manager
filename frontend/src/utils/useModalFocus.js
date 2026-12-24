@@ -13,9 +13,20 @@ import { useEffect, useRef } from 'react';
  * @param {React.RefObject} options.modalRef - Reference to the modal dialog DOM element.
  * @param {Function} options.onClose - Callback triggered to close the modal.
  * @param {React.RefObject} [options.initialFocusRef] - Optional element to receive initial focus.
+ * @param {boolean} [options.paused=false] - Pause key handling while a nested child modal is active.
  */
-export function useModalFocus({ modalRef, onClose, initialFocusRef }) {
+export function useModalFocus({ modalRef, onClose, initialFocusRef, paused = false }) {
   const previousActiveElementRef = useRef(null);
+  const onCloseRef = useRef(onClose);
+  const pausedRef = useRef(paused);
+
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
+
+  useEffect(() => {
+    pausedRef.current = paused;
+  }, [paused]);
 
   useEffect(() => {
     // 1. Record the element that triggered the modal for focus restoration
@@ -23,6 +34,7 @@ export function useModalFocus({ modalRef, onClose, initialFocusRef }) {
 
     // 2. Initial Focus Entry into modal
     const focusTimer = requestAnimationFrame(() => {
+      if (pausedRef.current) return;
       if (initialFocusRef?.current) {
         initialFocusRef.current.focus();
       } else if (modalRef.current) {
@@ -39,10 +51,12 @@ export function useModalFocus({ modalRef, onClose, initialFocusRef }) {
 
     // 3. Tab focus trap & Escape key dismissal
     const handleKeyDown = (e) => {
+      if (pausedRef.current) return;
+
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
-        onClose();
+        onCloseRef.current?.();
         return;
       }
 
@@ -94,5 +108,5 @@ export function useModalFocus({ modalRef, onClose, initialFocusRef }) {
         });
       }
     };
-  }, [modalRef, onClose, initialFocusRef]);
+  }, [modalRef, initialFocusRef]);
 }

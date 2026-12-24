@@ -63,7 +63,7 @@ export const getSkeleton = (text) => {
     .toLowerCase()
     .replace(/dny|jny|gy/g, 'jn')
     .replace(/x/g, 'ks')
-    .replace(/jh|zh/g, 'j')
+    .replace(/jh|zh|z/g, 'j')
     .replace(/ph/g, 'f')
     .replace(/w/g, 'v')
     .replace(/sh/g, 's')
@@ -72,12 +72,58 @@ export const getSkeleton = (text) => {
     .replace(/bh/g, 'b')
     .replace(/kh/g, 'k')
     .replace(/gh/g, 'g')
+    .replace(/vh/g, 'v')
     .replace(/[aeiouy]/g, '')
     .replace(/[^a-z0-9\s]/g, '')
     .replace(/\s+/g, ' ')
     .trim();
 
   return normalized.replace(/([a-z])\1+/g, '$1'); 
+};
+
+/**
+ * Matches space-less / concatenated multi-part names (e.g. "DEEPAKBALURAMBANSAL" matching "Deepak Bansal")
+ * inside a single long alphabetic word (>= 9 chars) while preserving token sequence to avoid false positives.
+ */
+export const matchConcatenatedTokens = (words, queryWordMeta) => {
+  if (!Array.isArray(words) || !Array.isArray(queryWordMeta) || queryWordMeta.length < 2) return false;
+  if (queryWordMeta.some(q => !q.word || /\d/.test(q.word) || q.word.length < 3 || !q.skel || q.skel.length < 2)) {
+    return false;
+  }
+
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    if (!w || w.length < 9 || /\d/.test(w)) continue;
+    const wClean = w.replace(/[^a-z]/g, '');
+    if (wClean.length < 9) continue;
+    const wSkel = getSkeleton(wClean);
+
+    let litCursor = 0;
+    let litOk = true;
+    for (let q = 0; q < queryWordMeta.length; q++) {
+      const idx = wClean.indexOf(queryWordMeta[q].word, litCursor);
+      if (idx === -1) {
+        litOk = false;
+        break;
+      }
+      litCursor = idx + queryWordMeta[q].word.length;
+    }
+    if (litOk) return true;
+
+    let skelCursor = 0;
+    let skelOk = true;
+    for (let q = 0; q < queryWordMeta.length; q++) {
+      const qSk = queryWordMeta[q].skel;
+      const idx = wSkel.indexOf(qSk, skelCursor);
+      if (idx === -1) {
+        skelOk = false;
+        break;
+      }
+      skelCursor = idx + qSk.length;
+    }
+    if (skelOk) return true;
+  }
+  return false;
 };
 
 // Comprehensive Bidirectional Legal Deed & Term Translation Dictionary (English ⇄ Marathi/Devanagari)
@@ -92,7 +138,8 @@ export const deedSynonyms = {
   'अॅग्रीमेंट': ['agreement', 'agrement', 'करारनामा', 'अँग्रीमेंट', 'अॅग्रीमेंट'],
   'अग्रीमेंट': ['agreement', 'agrement', 'करारनामा', 'अँग्रीमेंट', 'अॅग्रीमेंट'],
   'sale': ['खरेदीखत', 'विक्रीखत', 'सेल', 'खरेदी', 'sale'],
-  'saledeed': ['खरेदीखत', 'विक्रीखत', 'सेल डीड', 'sale deed', 'saledeed'],
+  'saledeed': ['खरेदीखत', 'विक्रीखत', 'सेल डीड', 'sale deed', 'saledeed', 'sale'],
+  'sale deed': ['खरेदीखत', 'विक्रीखत', 'सेल डीड', 'sale deed', 'saledeed', 'sale'],
   'खरेदीखत': ['sale deed', 'sale', 'खरेदीखत', 'विक्रीखत', 'सेल डीड'],
   'leaveandlicense': ['लिव्ह अॅड लायसन्सेस', 'लिव्ह अँड लायसन्स', 'लिव्ह अॅन्ड लायसेंसेस', 'लायसन्स', 'leave and licenses', 'leave and license'],
   'license': ['लिव्ह अॅड लायसन्सेस', 'लिव्ह अँड लायसन्स', 'लायसन्स', 'लायसन्सेस', 'license'],
@@ -117,8 +164,13 @@ export const deedSynonyms = {
   'बक्षीसपत्र': ['gift', 'बक्षीसपत्र', 'दानपत्र', 'गिफ्ट डीड'],
   'release': ['हक्कसोडपत्र', 'सोडपत्र', 'रिलीज', 'release'],
   'हक्कसोडपत्र': ['release', 'हक्कसोडपत्र', 'सोडपत्र', 'रिलीज डीड'],
-  'partition': ['वाटपपत्र', 'पार्टिशन', 'partition'],
-  'वाटपपत्र': ['partition', 'वाटपपत्र', 'पार्टिशन'],
+  'partition': ['वाटपपत्र', 'वाटणीपत्र', 'पार्टिशन', 'partition'],
+  'वाटपपत्र': ['partition', 'वाटपपत्र', 'वाटणीपत्र', 'पार्टिशन'],
+  'वाटणीपत्र': ['partition', 'वाटणीपत्र', 'वाटपपत्र', 'पार्टिशन'],
+  'society': ['सोसायटी', 'सोसा.', 'society'],
+  'सोसायटी': ['society', 'सोसायटी'],
+  'properties': ['प्रॉपर्टीज', 'प्रॉपर्टी', 'properties'],
+  'प्रॉपर्टीज': ['properties', 'प्रॉपर्टीज'],
   'powerofattorney': ['कुलमुखत्यारपत्र', 'पॉवर ऑफ ॲटर्नी', 'power of attorney', 'poa'],
   'poa': ['कुलमुखत्यारपत्र', 'पॉवर ऑफ ॲटर्नी', 'poa'],
   'कुलमुखत्यारपत्र': ['power of attorney', 'poa', 'कुलमुखत्यारपत्र'],
@@ -408,6 +460,14 @@ export const matchSingleCell = (cellValue, prep) => {
           break;
         }
 
+        // Token-level legal synonym support inside multi-word queries
+        const wordSyns = deedSynonyms[qMeta.word];
+        if (wordSyns && wordSyns.some(syn => rawCell.includes(syn) || cleanCell.includes(syn))) {
+          wordMatched = true;
+          allExactWords = false;
+          break;
+        }
+
         // STRICT WORD-LEVEL SKELETON MATCH: Only for alphabetic words (never numeric identifiers)
         if (!/\d/.test(qMeta.word) && !/\d/.test(cWord)) {
           const cSkel = getSkeleton(cWord);
@@ -440,6 +500,11 @@ export const matchSingleCell = (cellValue, prep) => {
       } else {
         return { matched: true, tier: 'PHONETIC', score: 80, reason: 'Phonetic match' };
       }
+    }
+
+    // Tier 2.5: Space-less / Concatenated multi-part name matcher (e.g. "DEEPAKBALURAMBANSAL" <-> "Deepak Bansal")
+    if (matchConcatenatedTokens(cellWords, prep.queryWordMeta)) {
+      return { matched: true, tier: 'PHONETIC', score: 82, reason: 'Concatenated name match' };
     }
   }
 
@@ -516,21 +581,12 @@ export const executeSmartSearch = (masterData, criteriaList, matchMode = 'AND', 
     const cleanQuery = rawQuery.replace(/[{}"\[\]\(\)\-\-]/g, ' ').replace(/\s+/g, ' ').trim();
     const cleanQueryTrans = transliterate(cleanQuery);
     const compactQuery = rawQuery.replace(/[\s_\-]+/g, '');
-    const synSet = new Set([
+    // Full-query synonyms (only phrases/tokens that represent the ENTIRE query, avoiding multi-word false positives)
+    const synonyms = Array.from(new Set([
       ...(deedSynonyms[rawQuery] || []),
       ...(deedSynonyms[cleanQuery] || []),
       ...(deedSynonyms[compactQuery] || [])
-    ]);
-    const qWordList = cleanQuery.split(/\s+/);
-    for (let i = 0; i < qWordList.length; i++) {
-      const w = qWordList[i];
-      if (deedSynonyms[w]) {
-        for (let j = 0; j < deedSynonyms[w].length; j++) {
-          synSet.add(deedSynonyms[w][j]);
-        }
-      }
-    }
-    const synonyms = Array.from(synSet);
+    ]));
 
     return {
       column: c.column,
@@ -646,6 +702,13 @@ export const executeSmartSearch = (masterData, criteriaList, matchMode = 'AND', 
           for (let qMeta of prep.queryWordMeta) {
             if (blob.transBlob.includes(qMeta.word)) continue;
 
+            // Per-word legal/domain synonym check inside multi-word global query
+            const wSyns = deedSynonyms[qMeta.word];
+            if (wSyns && wSyns.some(syn => blob.rawBlob.includes(syn))) {
+              allExact = false;
+              continue;
+            }
+
             // Strict word-level skeleton match over indexed row words
             let wordSkelMatched = false;
             if (qMeta.skel && blob.wordSkels) {
@@ -683,6 +746,11 @@ export const executeSmartSearch = (masterData, criteriaList, matchMode = 'AND', 
             if (hasTypo) return { matched: true, tier: 'PARTY', score: 70, column: 'ALL', reason: 'Typo-tolerant match' };
             return { matched: true, tier: 'PHONETIC', score: 80, column: 'ALL', reason: 'Phonetic match in row' };
           }
+
+          // Tier 2.5: Concatenated multi-part name check in global row words
+          if (matchConcatenatedTokens(blob.words, prep.queryWordMeta)) {
+            return { matched: true, tier: 'PHONETIC', score: 82, column: 'ALL', reason: 'Concatenated name match' };
+          }
         }
 
         return null;
@@ -701,7 +769,7 @@ export const executeSmartSearch = (masterData, criteriaList, matchMode = 'AND', 
           allPassed = false;
           break;
         }
-        criteriaResults.push(cRes);
+        criteriaResults.push({ ...cRes, prep: preparedCriteria[i] });
       }
       rowMatched = allPassed;
     } else { // OR
@@ -709,7 +777,7 @@ export const executeSmartSearch = (masterData, criteriaList, matchMode = 'AND', 
         const cRes = checkCriteria(preparedCriteria[i]);
         if (cRes) {
           rowMatched = true;
-          criteriaResults.push(cRes);
+          criteriaResults.push({ ...cRes, prep: preparedCriteria[i] });
         }
       }
     }
@@ -723,10 +791,69 @@ export const executeSmartSearch = (masterData, criteriaList, matchMode = 'AND', 
       if (tiers.includes('PARTY')) finalTier = 'PARTY';
       else if (tiers.includes('PHONETIC')) finalTier = 'PHONETIC';
 
+      // Resolve exact winning columns & hit snippet ONLY for matched rows ("Where was it found?")
+      const resolvedCols = new Set();
+      let snippet = '';
+      const rowKeys = Object.keys(row).filter(k => !k.startsWith('_'));
+      // Prioritize primary substantive fields before source metadata & lowercase alias duplicates
+      const priorityOrder = ['sellerparty', 'purchaserparty', 'propertydescription', 'docno', 'survey_no', 'flat_no', 'wing', 'village', 'society', 'docname', 'pdf_text', 'extracted_ocr_text'];
+      rowKeys.sort((a, b) => {
+        const aMeta = a === 'source_file' || a === 'source_sheet' || a === 'row_id';
+        const bMeta = b === 'source_file' || b === 'source_sheet' || b === 'row_id';
+        if (aMeta !== bMeta) return aMeta ? 1 : -1;
+        const aIdx = priorityOrder.indexOf(a.toLowerCase());
+        const bIdx = priorityOrder.indexOf(b.toLowerCase());
+        if (aIdx !== -1 || bIdx !== -1) {
+          return (aIdx === -1 ? 99 : aIdx) - (bIdx === -1 ? 99 : bIdx);
+        }
+        return 0;
+      });
+
+      const seenValues = new Set();
+      for (let i = 0; i < criteriaResults.length; i++) {
+        const cItem = criteriaResults[i];
+        if (cItem.column && cItem.column !== 'ALL' && cItem.column !== '_ALL_') {
+          resolvedCols.add(cItem.column);
+          if (!snippet && !cItem.prep?.isRange) {
+            const cellStr = String(getRowCellValue(row, cItem.column) || '').trim();
+            if (cellStr) snippet = `${cItem.column}: ${cellStr.slice(0, 90)}${cellStr.length > 90 ? '...' : ''}`;
+          }
+          continue;
+        }
+        if (cItem.prep && !cItem.prep.isRange) {
+          for (let k = 0; k < rowKeys.length; k++) {
+            const colKey = rowKeys[k];
+            const val = row[colKey];
+            if (val === undefined || val === null || val === '') continue;
+            const sVal = String(val).trim();
+            if (!sVal || seenValues.has(`${colKey.toLowerCase()}::${sVal}`)) continue;
+            seenValues.add(`${colKey.toLowerCase()}::${sVal}`);
+            if (matchSingleCell(sVal, cItem.prep).matched) {
+              resolvedCols.add(colKey);
+              if (!snippet) {
+                const qTerm = cItem.prep.rawQuery;
+                const hitPos = qTerm ? sVal.toLowerCase().indexOf(qTerm) : -1;
+                if (sVal.length > 95 && hitPos >= 0) {
+                  const start = Math.max(0, hitPos - 25);
+                  const end = Math.min(sVal.length, hitPos + qTerm.length + 55);
+                  const excerpt = `${start > 0 ? '...' : ''}${sVal.slice(start, end)}${end < sVal.length ? '...' : ''}`;
+                  snippet = `${colKey}: ${excerpt}`;
+                } else {
+                  snippet = `${colKey}: ${sVal.slice(0, 95)}${sVal.length > 95 ? '...' : ''}`;
+                }
+              }
+            }
+          }
+        }
+      }
+
       row._matchScore = avgScore;
       row._matchTier = finalTier;
       row._matchReason = criteriaResults.map(c => c.reason).filter(Boolean).join('; ');
-      row._matchedColumns = Array.from(new Set(criteriaResults.map(c => c.column).filter(Boolean)));
+      row._matchedColumns = resolvedCols.size > 0
+        ? Array.from(resolvedCols)
+        : Array.from(new Set(criteriaResults.map(c => c.column).filter(Boolean)));
+      row._matchedSnippet = snippet;
 
       matchedRows.push(row);
     }

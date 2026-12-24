@@ -1,7 +1,7 @@
 import { enrichRow, normalizeDevanagariDigits } from './propertyParser.js';
 
 // Extract Maharashtra IGR Index-II deed fields from raw text
-export function parseIgrIndex2Text(fullText, fileName) {
+export function parseIgrIndex2Text(fullText, fileName, pageTexts = null) {
   const records = [];
 
   // Split by deed header markers if multiple deeds exist in the text (supports "दस्तऐवज क्र.", "द. क्र.", "दस्तऐवज क्रमांक", "Doc No.")
@@ -12,6 +12,14 @@ export function parseIgrIndex2Text(fullText, fileName) {
 
   for (let bIdx = 0; bIdx < blocksToProcess.length; bIdx++) {
     const block = blocksToProcess[bIdx];
+
+    // Identify exact originating page when pageTexts are supplied
+    let sourcePage = 1;
+    if (Array.isArray(pageTexts) && pageTexts.length > 0) {
+      const probe = block.trim().slice(0, 60).replace(/\s+/g, ' ');
+      const foundIdx = pageTexts.findIndex(pt => pt.replace(/\s+/g, ' ').includes(probe));
+      if (foundIdx >= 0) sourcePage = foundIdx + 1;
+    }
 
     // Match document number: e.g. "दस्तऐवज क्र. : 16060 / 2024", Devanagari "१६०६० / २०२४", or "Doc No: 16060"
     const docNoMatch = block.match(/(?:[०-९\d]+\.\s*)?(?:दस्तऐवज\s*(?:क्र\.|क्रमांक|नं\.?)|द\.\s*क्र\.|Doc(?:ument)?\s*No\.?)\s*[:\-]?\s*([०-९\d]+)/i);
@@ -24,11 +32,11 @@ export function parseIgrIndex2Text(fullText, fileName) {
 
     // Match document name: e.g. "खरेदीखत" or "Agreement to Sale"
     const docNameMatch = block.match(/(?:[०-९\d]+\.\s*)?(?:दस्तऐवजाचा\s*प्रकार|Deed\s*Type|Document\s*Type)\s*[:\-]?\s*([^\n\r]+)/i);
-    const docName = docNameMatch ? docNameMatch[1].trim() : (block.includes('खरेदीखत') ? 'खरेदीखत (Sale Deed)' : (block.includes('गहाणखत') ? 'गहाणखत (Mortgage)' : 'Index-II Deed'));
+    const docName = docNameMatch ? docNameMatch[1].trim() : (block.includes('खरेदीखत') ? 'खरेदीखत (Sale Deed)' : (block.includes('गहाणखत') ? 'गहाणखत (Mortgage)' : 'Unidentified Deed Type'));
 
     // Match SRO office: e.g. "हवेली क्र. ३" or "Haveli No. 3"
     const sroMatch = block.match(/(?:[०-९\d]+\.\s*)?(?:दुय्यम\s*निबंधक|Sub-Registrar|SRO)\s*[:\-]?\s*([^\n\r]+)/i);
-    const sroName = sroMatch ? sroMatch[1].trim() : 'हवेली (Haveli)';
+    const sroName = sroMatch ? sroMatch[1].trim() : '';
 
     // Financial amounts: Consideration & Market Value (supporting both English and Devanagari numerals)
     const consMatch = block.match(/(?:[०-९\d]+\.\s*)?(?:मोबदला|Consideration(?:\s*Amount)?)\s*[:\-]?\s*(?:₹|Rs\.?)?\s*([०-९\d,]+)/i);
@@ -66,7 +74,7 @@ export function parseIgrIndex2Text(fullText, fileName) {
     const isPropertyExtracted = propDesc.length >= 25;
 
     const fieldConfidence = {
-      docno: isDocNoExtracted ? 'EXTRACTED' : 'INFERRED_DEFAULT',
+      docno: isDocNoExtracted ? 'EXTRACTED' : 'MISSING',
       registrationdate: isRegDateExtracted ? 'EXTRACTED' : 'UNSTATED',
       consideration: isConsiderationExtracted ? 'EXTRACTED' : 'UNSTATED',
       parties: isDuplicateParties ? 'SUSPICIOUS_DUPLICATE' : areBothPartiesExtracted ? 'EXTRACTED' : isPartialPartiesExtracted ? 'PARTIAL' : 'MISSING',
@@ -99,16 +107,16 @@ export function parseIgrIndex2Text(fullText, fileName) {
         : 'UNCERTAIN';
 
     const parsedRow = {
-      docno: docNo || String(1000 + bIdx),
-      registrationdate: regDate || '—',
+      docno: docNo || '',
+      registrationdate: regDate || '',
       docname: docName,
       sroname: sroName,
       consideration_amt: consAmt,
       marketvalue: mktVal,
       stampdutypaid: stampDuty,
       registrationfees: regFee,
-      sellerparty: sellerParty || 'Parties per Index-II',
-      purchaserparty: buyerParty || 'Allottee per Index-II',
+      sellerparty: sellerParty || '',
+      purchaserparty: buyerParty || '',
       propertydescription: propDesc,
       source_file: fileName,
       source_sheet: 'PDF_Extract',
@@ -118,7 +126,8 @@ export function parseIgrIndex2Text(fullText, fileName) {
       _fieldConfidence: fieldConfidence,
       _confidenceScore: confidenceScore,
       _rawText: block.trim(),
-      _deedIndex: bIdx + 1
+      _deedIndex: bIdx + 1,
+      _sourcePage: sourcePage
     };
 
     records.push(enrichRow(parsedRow));
@@ -126,9 +135,187 @@ export function parseIgrIndex2Text(fullText, fileName) {
   return records;
 }
 
+/**
+ * Reconstructs natural reading-order lines and horizontal column spans from PDF.js text items.
+ * Handles multi-column tables and baseline jitter cleanly without flattening rows together.
+ */
+export function reconstructPdfPageLayout(items = []) {
+  if (!Array.isArray(items) || items.length === 0) {
+    return { lines: [], text: '' };
+  }
+
+  const normalized = [];
+  for (const item of items) {
+    const str = typeof item?.str === 'string' ? item.str : '';
+    if (!str && !item?.hasEOL) continue;
+    const t = Array.isArray(item?.transform) ? item.transform : null;
+    const x = t && Number.isFinite(t[4]) ? t[4] : 0;
+    const y = t && Number.isFinite(t[5]) ? t[5] : 0;
+    const width = Number.isFinite(item?.width) && item.width > 0 ? item.width : (str.length * 4.5);
+    normalized.push({ str, x, y, width, hasTransform: Boolean(t) });
+  }
+
+  if (normalized.length === 0) return { lines: [], text: '' };
+
+  // Group into Y-bands (tolerance 3.5pt handles slight baseline wobble)
+  const rowClusters = [];
+  for (const it of normalized) {
+    if (!it.str.trim()) continue;
+    let targetCluster = null;
+    for (let i = rowClusters.length - 1; i >= Math.max(0, rowClusters.length - 12); i--) {
+      if (Math.abs(rowClusters[i].y - it.y) <= 3.5) {
+        targetCluster = rowClusters[i];
+        break;
+      }
+    }
+    if (!targetCluster) {
+      targetCluster = { y: it.y, items: [] };
+      rowClusters.push(targetCluster);
+    }
+    targetCluster.items.push(it);
+  }
+
+  // Sort top-to-bottom (higher PDF Y = higher on page)
+  rowClusters.sort((a, b) => b.y - a.y);
+
+  const lines = rowClusters.map(cluster => {
+    cluster.items.sort((a, b) => a.x - b.x);
+    const spans = [];
+    let currentSpan = null;
+
+    for (const it of cluster.items) {
+      const piece = it.str;
+      if (!currentSpan) {
+        currentSpan = { x: it.x, endX: it.x + it.width, text: piece };
+        continue;
+      }
+      const gap = it.x - currentSpan.endX;
+      // Large horizontal gap denotes a separate table column
+      if (gap > 14) {
+        if (currentSpan.text.trim()) {
+          spans.push({ x: currentSpan.x, endX: currentSpan.endX, text: currentSpan.text.trim() });
+        }
+        currentSpan = { x: it.x, endX: it.x + it.width, text: piece };
+      } else {
+        const needsSpace = gap > 1.5 && !currentSpan.text.endsWith(' ') && !piece.startsWith(' ');
+        currentSpan.text += (needsSpace ? ' ' : '') + piece;
+        currentSpan.endX = Math.max(currentSpan.endX, it.x + it.width);
+      }
+    }
+    if (currentSpan && currentSpan.text.trim()) {
+      spans.push({ x: currentSpan.x, endX: currentSpan.endX, text: currentSpan.text.trim() });
+    }
+
+    const lineText = spans.map(s => s.text).join('  ');
+    return { y: cluster.y, text: lineText, spans };
+  }).filter(l => l.text.trim().length > 0);
+
+  return {
+    lines,
+    text: lines.map(l => l.text).join('\n')
+  };
+}
+
+/**
+ * Extracts structured tabular rows when a generic digital PDF uses multi-column aligned layout.
+ * Falls back cleanly if the PDF is prose rather than a table.
+ */
+export function parseTabularPdfPages(pageLayouts, fileName, numPages) {
+  const MAX_GENERIC_PDF_ROWS = 25000;
+  let candidateHeader = null;
+  let candidateHeaderPage = 0;
+  let candidateHeaderIdx = -1;
+
+  for (let p = 0; p < pageLayouts.length; p++) {
+    const lines = pageLayouts[p].lines || [];
+    for (let i = 0; i < lines.length; i++) {
+      const spans = lines[i].spans || [];
+      const multiFollowing = lines.slice(i + 1, i + 6).filter(l => (l.spans || []).length >= 2).length;
+      // eslint-disable-next-line no-misleading-character-class
+      const alphaSpans = spans.filter(s => /[A-Za-z\u0900-\u097F]/.test(s.text) && s.text.length <= 48).length;
+      if (spans.length >= 3 && alphaSpans >= 2 && multiFollowing >= 2) {
+        candidateHeader = spans;
+        candidateHeaderPage = p;
+        candidateHeaderIdx = i;
+        break;
+      }
+    }
+    if (candidateHeader) break;
+  }
+
+  if (candidateHeader) {
+    const usedHeaders = new Set();
+    const colAnchors = candidateHeader.map((sp, idx) => {
+      let base = sp.text.replace(/\s+/g, ' ').trim() || `Column_${idx + 1}`;
+      if (usedHeaders.has(base)) base = `${base}_${idx + 1}`;
+      usedHeaders.add(base);
+      return {
+        name: base,
+        midX: (sp.x + sp.endX) / 2,
+        x: sp.x
+      };
+    });
+    const headerSignature = colAnchors.map(c => c.name.toLowerCase()).join('|');
+    const structuredRows = [];
+
+    for (let p = candidateHeaderPage; p < pageLayouts.length && structuredRows.length < MAX_GENERIC_PDF_ROWS; p++) {
+      const lines = pageLayouts[p].lines || [];
+      const startLine = p === candidateHeaderPage ? candidateHeaderIdx + 1 : 0;
+      for (let lIdx = startLine; lIdx < lines.length && structuredRows.length < MAX_GENERIC_PDF_ROWS; lIdx++) {
+        const line = lines[lIdx];
+        const spans = line.spans || [];
+        if (spans.length < 2) continue;
+
+        const rowSig = spans.map(s => s.text.toLowerCase()).join('|');
+        if (rowSig === headerSignature) continue; // Skip repeated page headers
+
+        const rowObj = {
+          row_id: structuredRows.length + 1,
+          source_file: fileName,
+          source_sheet: `Page_${p + 1}`,
+          _extractionStatus: 'SUCCESS',
+          _extractionSource: 'DIGITAL_PDF_TABLE',
+          _pageCount: numPages,
+          _sourcePage: p + 1,
+          _sourceLine: lIdx + 1
+        };
+        for (const col of colAnchors) rowObj[col.name] = '';
+
+        for (const sp of spans) {
+          const spMid = (sp.x + sp.endX) / 2;
+          let bestCol = colAnchors[0];
+          let bestDist = Infinity;
+          for (const col of colAnchors) {
+            const dist = Math.min(Math.abs(spMid - col.midX), Math.abs(sp.x - col.x));
+            if (dist < bestDist) {
+              bestDist = dist;
+              bestCol = col;
+            }
+          }
+          rowObj[bestCol.name] = rowObj[bestCol.name]
+            ? `${rowObj[bestCol.name]} ${sp.text}`
+            : sp.text;
+        }
+        structuredRows.push(enrichRow(rowObj));
+      }
+    }
+
+    if (structuredRows.length >= 2) {
+      return structuredRows;
+    }
+  }
+
+  return null;
+}
+
 // In-Browser PDF Text Extractor (100% Client-Side & Zero-CDN Offline Privacy)
-export async function parsePdfBuffer(arrayBuffer, fileName) {
+export async function parsePdfBuffer(arrayBuffer, fileName, options = {}) {
+  const { onProgress = null, signal = null } = options;
   try {
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+
     const pdfModule = await import('pdfjs-dist/build/pdf.js');
     const pdfjsLib = pdfModule.default || pdfModule;
     if (pdfjsLib.GlobalWorkerOptions && !pdfjsLib.GlobalWorkerOptions.workerSrc) {
@@ -142,43 +329,57 @@ export async function parsePdfBuffer(arrayBuffer, fileName) {
     const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(arrayBuffer) });
     const pdf = await loadingTask.promise;
     const numPages = pdf.numPages;
+    const pageLayouts = [];
     const pageTexts = [];
 
     for (let i = 1; i <= numPages; i++) {
+      if (signal?.aborted) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
+      if (onProgress) {
+        onProgress({
+          status: 'reading_pdf',
+          progress: Math.round(((i - 1) / numPages) * 100),
+          detail: `Reading PDF page ${i} of ${numPages}...`
+        });
+      }
       const page = await pdf.getPage(i);
       const textContent = await page.getTextContent();
-      const pageStr = textContent.items.map(item => item.str).join(' ');
-      pageTexts.push(pageStr);
+      const layout = reconstructPdfPageLayout(textContent.items);
+      pageLayouts.push(layout);
+      pageTexts.push(layout.text);
     }
 
     const fullPdfText = pageTexts.join('\n');
     const hasSufficientText = pageTexts.some(pt => pt.trim().length > 20);
 
-    // Scanned PDF detection: if embedded text layer is empty or unusable, flag clearly for OCR
+    // Scanned PDF detection: if embedded text layer is empty or unusable, invoke offline WASM OCR across all pages
     if (!hasSufficientText) {
       if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         try {
           const { ocrScannedPdf } = await import('./ocrEngine.js');
-          return await ocrScannedPdf(pdf, fileName, null);
+          return await ocrScannedPdf(pdf, fileName, { onProgress, signal });
         } catch (ocrErr) {
+          if (ocrErr?.name === 'AbortError') throw ocrErr;
           console.warn('Scanned PDF OCR attempt failed, using fallback advisory:', ocrErr);
         }
       }
       return [{
-        docno: 'SCANNED_DOC',
-        registrationdate: '—',
+        docno: '',
+        registrationdate: '',
         docname: 'Scanned Document (No Embedded Text)',
-        sroname: '—',
+        sroname: '',
         consideration_amt: 0,
         marketvalue: 0,
         stampdutypaid: 0,
         registrationfees: 0,
-        sellerparty: 'Scanned Image / OCR Required',
-        purchaserparty: 'Scanned Image / OCR Required',
+        sellerparty: '',
+        purchaserparty: '',
         propertydescription: `This PDF (${fileName}, ${numPages} page${numPages > 1 ? 's' : ''}) appears to be a scanned image with no embedded digital text layer. Real-time OCR or searchable PDF conversion is recommended.`,
         source_file: fileName,
         source_sheet: 'Scanned_PDF',
         _extractionStatus: 'SCANNED_NEEDS_OCR',
+        _extractionCertainty: 'UNCERTAIN',
         _isWarning: true,
         _pageCount: numPages
       }];
@@ -186,37 +387,51 @@ export async function parsePdfBuffer(arrayBuffer, fileName) {
 
     // Strategy 1: Check if this is an IGR Index-II or Government Deed PDF
     if (fullPdfText.includes('दस्त') || fullPdfText.includes('नोंदणी') || fullPdfText.includes('Index') || fullPdfText.includes('मोबदला')) {
-      return parseIgrIndex2Text(fullPdfText, fileName);
+      return parseIgrIndex2Text(fullPdfText, fileName, pageTexts);
     }
 
-    // Strategy 2: Generic Tabular PDF parsing (extract lines that look like table records)
-    const lines = fullPdfText.split(/\r?\n/).map(l => l.trim()).filter(l => l.length > 5);
-    const genericRows = [];
+    // Strategy 2A: Coordinate-aware Tabular PDF table extraction
+    const tabularRows = parseTabularPdfPages(pageLayouts, fileName, numPages);
+    if (tabularRows && tabularRows.length > 0) {
+      return tabularRows;
+    }
 
-    if (lines.length > 0) {
-      for (let i = 0; i < Math.min(lines.length, 500); i++) {
+    // Strategy 2B: Generic line-by-line PDF parsing (up to 25,000 lines with exact page & line provenance)
+    const genericRows = [];
+    for (let p = 0; p < pageTexts.length; p++) {
+      const pLines = pageTexts[p].split(/\r?\n/).map(l => l.trim()).filter(l => l.length > 5);
+      for (let lIdx = 0; lIdx < pLines.length && genericRows.length < 25000; lIdx++) {
         genericRows.push({
-          row_id: i + 1,
-          pdf_text: lines[i],
+          row_id: genericRows.length + 1,
+          pdf_text: pLines[lIdx],
           source_file: fileName,
-          source_sheet: 'Page_Content',
+          source_sheet: `Page_${p + 1}`,
           _extractionStatus: 'SUCCESS',
-          _pageCount: numPages
+          _extractionSource: 'DIGITAL_PDF_TEXT',
+          _pageCount: numPages,
+          _sourcePage: p + 1,
+          _sourceLine: lIdx + 1
         });
       }
-    } else {
+    }
+
+    if (genericRows.length === 0) {
       genericRows.push({
         row_id: 1,
         content: fullPdfText.slice(0, 500),
         source_file: fileName,
-        source_sheet: 'Document_Summary',
+        source_sheet: 'Page_1',
         _extractionStatus: 'PARTIAL',
-        _pageCount: numPages
+        _extractionCertainty: 'UNCERTAIN',
+        _pageCount: numPages,
+        _sourcePage: 1,
+        _sourceLine: 1
       });
     }
 
     return genericRows;
   } catch (err) {
+    if (err?.name === 'AbortError') throw err;
     console.warn('PDF parsing error, falling back to text stream:', err);
     try {
       const decoder = new TextDecoder('utf-8');
@@ -230,19 +445,20 @@ export async function parsePdfBuffer(arrayBuffer, fileName) {
 
     return [{
       docno: 'PARSE_ERROR',
-      registrationdate: '—',
+      registrationdate: '',
       docname: 'PDF Parse Error',
-      sroname: '—',
+      sroname: '',
       consideration_amt: 0,
       marketvalue: 0,
       stampdutypaid: 0,
       registrationfees: 0,
-      sellerparty: '—',
-      purchaserparty: '—',
+      sellerparty: '',
+      purchaserparty: '',
       propertydescription: `Failed to parse PDF document: ${err.message}`,
       source_file: fileName,
       source_sheet: 'Error_Log',
       _extractionStatus: 'FAILED',
+      _extractionCertainty: 'UNCERTAIN',
       _isWarning: true
     }];
   }

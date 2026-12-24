@@ -165,7 +165,10 @@ async function runBrowserWorkflow(browserConfig, targetUrl) {
     if (keywordInput) {
       // Type English query
       await keywordInput.type('Sharma', { delay: 25 });
-      await new Promise(r => setTimeout(r, 600)); // Allow debounce to settle
+      await page.waitForFunction(() => {
+        const liveRegion = document.querySelector('[role="status"][aria-live="polite"]');
+        return liveRegion && liveRegion.textContent.includes('matching record');
+      }, { timeout: 3000 }).catch(() => {});
 
       // Verify matching count in DOM
       const rowCount = await page.evaluate(() => document.querySelectorAll('tbody tr').length);
@@ -179,23 +182,36 @@ async function runBrowserWorkflow(browserConfig, targetUrl) {
       const hasProperLiveText = Boolean(liveText && liveText.includes('matching record'));
       recordCheck('A11Y_LIVE_REGION', hasProperLiveText, `Screen reader live region announced: "${liveText}"`);
 
-      // Clear search
-      await page.evaluate(el => el.value = '', keywordInput);
-      await keywordInput.type(' ');
-      await page.keyboard.press('Backspace');
-      await new Promise(r => setTimeout(r, 400));
+      // Clear search via React UI clear button (ensures controlled state resets cleanly)
+      await page.evaluate(() => {
+        const input = document.querySelector('input[placeholder*="Type any name"]');
+        const clearBtn = input?.parentElement?.querySelector('button');
+        if (clearBtn) clearBtn.click();
+      });
+      await page.waitForFunction(() => {
+        const input = document.querySelector('input[placeholder*="Type any name"]');
+        return input && input.value === '';
+      }, { timeout: 2000 }).catch(() => {});
 
       // Test Marathi search query
       await keywordInput.type('कुमार', { delay: 25 });
-      await new Promise(r => setTimeout(r, 600));
+      await page.waitForFunction(() => {
+        const liveRegion = document.querySelector('[role="status"][aria-live="polite"]');
+        return liveRegion && liveRegion.textContent.includes('matching record');
+      }, { timeout: 3000 }).catch(() => {});
       const mrRowCount = await page.evaluate(() => document.querySelectorAll('tbody tr').length);
       recordCheck('SEARCH_MR', mrRowCount > 0, `Marathi query "कुमार" matched ${mrRowCount} record(s)`);
 
-      // Clear search
-      await page.evaluate(el => el.value = '', keywordInput);
-      await keywordInput.type(' ');
-      await page.keyboard.press('Backspace');
-      await new Promise(r => setTimeout(r, 300));
+      // Clear search via React UI clear button
+      await page.evaluate(() => {
+        const input = document.querySelector('input[placeholder*="Type any name"]');
+        const clearBtn = input?.parentElement?.querySelector('button');
+        if (clearBtn) clearBtn.click();
+      });
+      await page.waitForFunction(() => {
+        const input = document.querySelector('input[placeholder*="Type any name"]');
+        return input && input.value === '';
+      }, { timeout: 2000 }).catch(() => {});
     } else {
       recordCheck('SEARCH_EN', false, 'Keyword search input not found');
       recordCheck('A11Y_LIVE_REGION', false, 'Search input not found');
